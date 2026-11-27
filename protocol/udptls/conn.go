@@ -263,6 +263,9 @@ func (c *udptlsConn) Read(p []byte) (int, error) {
 
 func (c *udptlsConn) Write(p []byte) (int, error) {
 	n, err := c.WriteBatch(context.Background(), [][]byte{p}, []int{len(p)})
+	if n == 1 && errors.Is(err, udpsession.ErrDatagramWrite) {
+		return len(p), err
+	}
 	if err != nil {
 		return 0, err
 	}

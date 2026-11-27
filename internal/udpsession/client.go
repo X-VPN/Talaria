@@ -5,6 +5,7 @@ package udpsession
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,9 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
+
+// ErrDatagramWrite marks a client UDP write error that does not invalidate the socket.
+var ErrDatagramWrite = errors.New("UDP datagram write failed")
 
 type NewClientConnReq struct {
 	MaxPacket int
@@ -154,6 +158,9 @@ func (s *clientConn) Read(p []byte) (int, error) {
 
 func (s *clientConn) Write(p []byte) (int, error) {
 	n, err := s.WriteBatch(context.Background(), [][]byte{p}, []int{len(p)})
+	if n == 1 && errors.Is(err, ErrDatagramWrite) {
+		return len(p), err
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -305,6 +312,9 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 				}
 				n, err := s.batchV6.ReadBatch(msgs, 0)
 				if err != nil {
+					if classifyReadError(err) == readErrorDrop {
+						continue
+					}
 					return 0, err
 				}
 				if n < 0 || n > batchN {
@@ -335,6 +345,9 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 			}
 			n, err := s.batchV4.ReadBatch(msgs, 0)
 			if err != nil {
+				if classifyReadError(err) == readErrorDrop {
+					continue
+				}
 				return 0, err
 			}
 			if n < 0 || n > batchN {
@@ -360,6 +373,9 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 	count := 0
 	for count < batchN {
 		if count == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			if err := s.refreshReadDeadline(time.Now()); err != nil {
 				return 0, err
 			}
@@ -372,6 +388,9 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 			n, err := s.conn.Read(bufs[count][:s.maxPacket])
 			restoreDeadline()
 			if err != nil {
+				if classifyReadError(err) == readErrorDrop {
+					break
+				}
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
 					break
 				}
@@ -386,6 +405,9 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 		}
 		n, err := s.conn.Read(bufs[count][:s.maxPacket])
 		if err != nil {
+			if classifyReadError(err) == readErrorDrop {
+				continue
+			}
 			return count, err
 		}
 		if n == 0 {
@@ -447,6 +469,9 @@ func (s *clientConn) readBatchGRO(ctx context.Context, bufs [][]byte, sizes []in
 	for count < batchN {
 		if s.groPendingN == 0 {
 			if count == 0 {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
 				if err := s.refreshReadDeadline(time.Now()); err != nil {
 					return count, err
 				}
@@ -461,6 +486,12 @@ func (s *clientConn) readBatchGRO(ctx context.Context, bufs [][]byte, sizes []in
 			}
 			n, oobn, _, _, err := s.conn.ReadMsgUDP(s.groReadBuf, s.groReadOOB)
 			if err != nil {
+				if classifyReadError(err) == readErrorDrop {
+					if count > 0 {
+						break
+					}
+					continue
+				}
 				if count > 0 {
 					if ne, ok := err.(net.Error); ok && ne.Timeout() {
 						return count, nil
@@ -553,10 +584,10 @@ func (s *clientConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int)
 	}
 	if s.udpGSO {
 		n, err := s.writeBatchWithGSO(bufs, sizes, batchN, nil)
-		if s.stats != nil {
+		if s.stats != nil && n > 0 {
 			s.stats.AddTX(n, sumBatchWriteSizes(bufs, sizes, n))
 		}
-		return n, err
+		return clientWriteResult(n, err)
 	}
 
 	if s.batchEnabled {
@@ -578,10 +609,10 @@ func (s *clientConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int)
 				return 0, nil
 			}
 			n, err := s.batchV6.WriteBatch(msgs[:outN], 0)
-			if s.stats != nil {
+			if s.stats != nil && n > 0 {
 				s.stats.AddTX(n, sumBatchWriteSizes(bufs, sizes, n))
 			}
-			return n, err
+			return clientWriteResult(n, err)
 		}
 		msgs := s.writeMsgs4[:batchN]
 		vecs := s.writeVecs4[:batchN]
@@ -600,10 +631,10 @@ func (s *clientConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int)
 			return 0, nil
 		}
 		n, err := s.batchV4.WriteBatch(msgs[:outN], 0)
-		if s.stats != nil {
+		if s.stats != nil && n > 0 {
 			s.stats.AddTX(n, sumBatchWriteSizes(bufs, sizes, n))
 		}
-		return n, err
+		return clientWriteResult(n, err)
 	}
 
 	count := 0
@@ -617,7 +648,7 @@ func (s *clientConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int)
 			if s.stats != nil {
 				s.stats.AddTX(count, writtenBytes)
 			}
-			return count, err
+			return clientWriteResult(count, err)
 		}
 		count++
 		writtenBytes += sz
@@ -626,6 +657,14 @@ func (s *clientConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int)
 		s.stats.AddTX(count, writtenBytes)
 	}
 	return count, nil
+}
+
+func clientWriteResult(n int, err error) (int, error) {
+	if err != nil && classifyReadError(err) == readErrorDrop {
+		// Linux sendmmsg can report -1 on failure; no datagrams were sent.
+		return max(n, 0), fmt.Errorf("%w: %w", ErrDatagramWrite, err)
+	}
+	return n, err
 }
 
 func (s *clientConn) writeBatchWithGSO(bufs [][]byte, sizes []int, batchN int, remote *net.UDPAddr) (int, error) {

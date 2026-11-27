@@ -17,6 +17,7 @@ import (
 	"github.com/X-VPN/Talaria/client/platform"
 	"github.com/X-VPN/Talaria/internal/extension"
 	"github.com/X-VPN/Talaria/internal/ippacket"
+	"github.com/X-VPN/Talaria/internal/udpsession"
 	"github.com/X-VPN/Talaria/protocol/vpnpacket"
 )
 
@@ -177,6 +178,9 @@ func (w *uplinkConnWriter) run() {
 		if err := writeConnFrame(w.conn, item.pkt.Bytes()); err != nil {
 			if item.pool != nil {
 				item.pool.Put(item.pkt)
+			}
+			if errors.Is(err, udpsession.ErrDatagramWrite) {
+				continue
 			}
 			w.setErr(err)
 			if w.onErr != nil {
@@ -1198,6 +1202,9 @@ func (s *session) runKeepAlive(ctx context.Context, conn net.Conn) error {
 				return fmt.Errorf("Talaria client: encode keepalive: %w", err)
 			}
 			if err := writeConnFrame(conn, raw); err != nil {
+				if errors.Is(err, udpsession.ErrDatagramWrite) {
+					continue
+				}
 				return fmt.Errorf("Talaria client: write keepalive: %w", err)
 			}
 		}
@@ -1222,7 +1229,7 @@ func (s *session) replyKeepAlive(conn net.Conn, packet *vpnpacket.VpnPacket) err
 	if err != nil {
 		return fmt.Errorf("Talaria client: encode keepalive reply: %w", err)
 	}
-	if err := writeConnFrame(conn, raw); err != nil {
+	if err := writeConnFrame(conn, raw); err != nil && !errors.Is(err, udpsession.ErrDatagramWrite) {
 		return fmt.Errorf("Talaria client: write keepalive reply: %w", err)
 	}
 	return nil
@@ -1364,6 +1371,9 @@ func writeConnFrame(conn net.Conn, frame []byte) error {
 		return net.ErrClosed
 	}
 	n, err := conn.Write(frame)
+	if n == len(frame) && errors.Is(err, udpsession.ErrDatagramWrite) {
+		return nil
+	}
 	if err == nil && n != len(frame) {
 		return io.ErrShortWrite
 	}
