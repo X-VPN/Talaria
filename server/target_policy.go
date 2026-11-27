@@ -218,6 +218,10 @@ func NewReferenceTargetPolicy(cfg ReferenceTargetPolicyConfig) (TargetPolicy, er
 }
 
 func (p *referenceTargetPolicy) ValidateTarget(_ context.Context, req TargetPolicyRequest) error {
+	return p.validateTarget(req, netip.Prefix{})
+}
+
+func (p *referenceTargetPolicy) validateTarget(req TargetPolicyRequest, isolatedClients netip.Prefix) error {
 	if req.IP.Zone() != "" {
 		return errTargetBlocked
 	}
@@ -251,6 +255,9 @@ func (p *referenceTargetPolicy) ValidateTarget(_ context.Context, req TargetPoli
 			target.IsLinkLocalUnicast() || target.IsLinkLocalMulticast() || target.IsMulticast() ||
 			target == netip.MustParseAddr("255.255.255.255") {
 			return errTargetBlocked
+		}
+		if isolatedClients.Contains(target) {
+			return fmt.Errorf("%w: client-to-client destination %s is not allowed", errTargetBlocked, target)
 		}
 		for _, prefix := range p.protected {
 			if prefix.Contains(target) {
@@ -440,6 +447,17 @@ func (s *Server) resolveStreamTarget(ctx context.Context, session SessionContext
 	if len(addresses) == 0 {
 		return nil, errors.New("Talaria server: target resolved to no addresses")
 	}
+	validateTarget := s.policy.ValidateTarget
+	if tun, ok := s.handler.(*TunPacketHandler); ok && tun != nil && !tun.allowPeers && tun.virtualIPPrefix.IsValid() {
+		policy, ok := s.policy.(*referenceTargetPolicy)
+		if !ok || policy == nil {
+			return nil, errTargetBlocked
+		}
+		prefix := tun.virtualIPPrefix
+		validateTarget = func(_ context.Context, req TargetPolicyRequest) error {
+			return policy.validateTarget(req, prefix)
+		}
+	}
 	for _, ip := range addresses {
 		request := TargetPolicyRequest{
 			Session: session,
@@ -450,13 +468,13 @@ func (s *Server) resolveStreamTarget(ctx context.Context, session SessionContext
 		}
 		var err error
 		if s.boundedOutbound {
-			err = s.policy.ValidateTarget(ctx, request)
+			err = validateTarget(ctx, request)
 			if err == nil {
 				err = ctx.Err()
 			}
 		} else {
 			_, err = callBoundedExtension(ctx, s.outboundSlots, s.resources, session.ClientID, "Talaria target policy", func() (struct{}, error) {
-				return struct{}{}, s.policy.ValidateTarget(ctx, request)
+				return struct{}{}, validateTarget(ctx, request)
 			}, nil)
 		}
 		if err != nil {
