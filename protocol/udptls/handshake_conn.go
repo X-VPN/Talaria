@@ -338,6 +338,7 @@ func (c *handshakeConn) readLoop() {
 	buf := make([]byte, c.maxPacket)
 	sizes := []int{0}
 	buffers := [][]byte{buf}
+	var records [1]wireReceiveRecord
 
 	for {
 		if err := c.ctx.Err(); err != nil {
@@ -352,10 +353,13 @@ func (c *handshakeConn) readLoop() {
 			c.signalRecv()
 			return
 		}
+		records[0] = wireReceiveRecord{}
 		retained := int64(0)
 		n, err := 0, error(nil)
 		retainedReader, retainsBudget := c.inner.(retainedBatchConn)
-		if retainsBudget {
+		if server, ok := c.inner.(*retryServerConn); ok {
+			n, retained, err = server.readBatchRetained(c.ctx, buffers, sizes, records[:])
+		} else if retainsBudget {
 			n, retained, err = retainedReader.ReadBatchRetained(c.ctx, buffers, sizes)
 		} else {
 			n, err = c.inner.ReadBatch(c.ctx, buffers, sizes)
@@ -395,7 +399,7 @@ func (c *handshakeConn) readLoop() {
 			}
 			continue
 		}
-		err = c.handleInboundPacket(buf[:sizes[0]])
+		err = c.handleInboundPacketWithWire(buf[:sizes[0]], records[0])
 		if retained > 0 {
 			retainedReader.ReleaseQueuedBytes(retained)
 		}
@@ -481,6 +485,10 @@ func (c *handshakeConn) writeLoop() {
 }
 
 func (c *handshakeConn) handleInboundPacket(pkt []byte) error {
+	return c.handleInboundPacketWithWire(pkt, wireReceiveRecord{})
+}
+
+func (c *handshakeConn) handleInboundPacketWithWire(pkt []byte, record wireReceiveRecord) error {
 	if len(pkt) < handshakeAckHeaderSize {
 		return nil
 	}
@@ -490,7 +498,7 @@ func (c *handshakeConn) handleInboundPacket(pkt []byte) error {
 			return nil
 		}
 		if c.retainPostHandshake {
-			c.queuePostHandshakePacket(pkt)
+			c.queuePostHandshakePacketWithWire(pkt, record)
 		}
 		return nil
 	}
@@ -541,6 +549,10 @@ func isHandshakeStartPacket(pkt []byte) bool {
 }
 
 func (c *handshakeConn) queuePostHandshakePacket(pkt []byte) {
+	c.queuePostHandshakePacketWithWire(pkt, wireReceiveRecord{})
+}
+
+func (c *handshakeConn) queuePostHandshakePacketWithWire(pkt []byte, record wireReceiveRecord) {
 	if len(pkt) == 0 {
 		return
 	}
@@ -566,6 +578,7 @@ func (c *handshakeConn) queuePostHandshakePacket(pkt []byte) {
 		buf:      buf,
 		n:        len(buf),
 		reserved: reserved,
+		wire:     record,
 	})
 	c.postHandshakeBytes = nextBytes
 }
