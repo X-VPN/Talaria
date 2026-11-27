@@ -38,6 +38,7 @@ import (
 
 const (
 	defaultHandshakeTimeout      = 10 * time.Second
+	wirePreambleTimeout          = 2 * time.Second
 	defaultSessionCleanupWorkers = 256
 	defaultFlowReclaimWorkers    = 8
 	defaultFlowReclaimQueue      = 256
@@ -550,7 +551,8 @@ func (s *Server) Close() error {
 func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransport.ControlHandler, lease *admissionLease) (err error) {
 	defer extension.Recover("SOCKS5 TLS control handler", &err)
 	defer lease.releasePending()
-	deadline := time.Now().Add(s.handshakeTimeout)
+	started := time.Now()
+	deadline := started.Add(s.handshakeTimeout)
 	if err := raw.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set TLS negotiation deadline: %w", err)
 	}
@@ -558,7 +560,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransp
 	if lease != nil {
 		source = lease.source
 	}
-	conn, err := s.handshakeConn(ctx, raw, source)
+	preambleDeadline := started.Add(min(wirePreambleTimeout, s.handshakeTimeout))
+	conn, err := s.handshakeConn(ctx, raw, source, preambleDeadline, deadline)
 	if err != nil {
 		return err
 	}
@@ -596,7 +599,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransp
 	}
 }
 
-func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string) (*tls.Conn, error) {
+func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string, preambleDeadline, deadline time.Time) (*tls.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -619,9 +622,21 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string)
 		s.wireKeyMu.RLock()
 		wireConn := wrapServerWire(raw, s.wireKey, s.wireReplay, source, s.now)
 		s.wireKeyMu.RUnlock()
+		defer wireConn.clearKey()
 		conn := tls.Server(wireConn, s.tlsConfig)
-		handshakeCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout)
+		handshakeCtx, cancel := context.WithDeadline(ctx, deadline)
 		err := extension.Do("SOCKS5 TLS server handshake", func() error {
+			if preambleDeadline.Before(deadline) {
+				if err := raw.SetReadDeadline(preambleDeadline); err != nil {
+					return fmt.Errorf("set wire preamble read deadline: %w", err)
+				}
+				if err := wireConn.initializeServer(); err != nil {
+					return fmt.Errorf("validate wire preamble: %w", err)
+				}
+				if err := raw.SetReadDeadline(deadline); err != nil {
+					return fmt.Errorf("restore TLS negotiation read deadline: %w", err)
+				}
+			}
 			return conn.HandshakeContext(handshakeCtx)
 		})
 		cancel()
@@ -632,7 +647,7 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string)
 		}
 	}()
 	defer close(abandoned)
-	timer := time.NewTimer(s.handshakeTimeout)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
