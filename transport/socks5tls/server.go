@@ -396,6 +396,7 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 		}
 	}()
 
+	var acceptDelay time.Duration
 	for {
 		var raw net.Conn
 		err := extension.Do("SOCKS5 TLS listener accept", func() error {
@@ -407,7 +408,29 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 			if !extension.IsNil(raw) {
 				_ = extension.Do("SOCKS5 TLS failed accepted connection close", raw.Close)
 			}
-			if ctx.Err() != nil || s.isClosed() || errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil {
+				// Close active connections before the deferred worker wait.
+				_ = s.Close()
+				return nil
+			}
+			if s.isClosed() || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			if isRetryableAcceptError(err) {
+				if acceptDelay == 0 {
+					acceptDelay = 10 * time.Millisecond
+				} else {
+					acceptDelay = min(2*acceptDelay, time.Second)
+				}
+				timer := time.NewTimer(acceptDelay)
+				select {
+				case <-timer.C:
+					continue
+				case <-ctx.Done():
+				case <-s.closed:
+				}
+				timer.Stop()
+				_ = s.Close()
 				return nil
 			}
 			_ = s.Close()
@@ -417,6 +440,7 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 			_ = s.Close()
 			return errors.New("SOCKS5 TLS listener returned a nil connection")
 		}
+		acceptDelay = 0
 		var remote net.Addr
 		if err := extension.Run("SOCKS5 TLS accepted connection remote address", func() {
 			remote = raw.RemoteAddr()
