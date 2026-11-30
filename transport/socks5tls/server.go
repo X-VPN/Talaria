@@ -553,14 +553,14 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransp
 	defer lease.releasePending()
 	started := time.Now()
 	deadline := started.Add(s.handshakeTimeout)
-	if err := raw.SetDeadline(deadline); err != nil {
-		return fmt.Errorf("set TLS negotiation deadline: %w", err)
+	preambleDeadline := started.Add(min(wirePreambleTimeout, s.handshakeTimeout))
+	if err := raw.SetDeadline(preambleDeadline); err != nil {
+		return fmt.Errorf("set wire preamble deadline: %w", err)
 	}
 	source := ""
 	if lease != nil {
 		source = lease.source
 	}
-	preambleDeadline := started.Add(min(wirePreambleTimeout, s.handshakeTimeout))
 	conn, err := s.handshakeConn(ctx, raw, source, preambleDeadline, deadline)
 	if err != nil {
 		return err
@@ -615,6 +615,7 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 		conn *tls.Conn
 		err  error
 	}
+	preambleResult := make(chan error)
 	resultCh := make(chan result)
 	abandoned := make(chan struct{})
 	go func() {
@@ -623,18 +624,21 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 		wireConn := wrapServerWire(raw, s.wireKey, s.wireReplay, source, s.now)
 		s.wireKeyMu.RUnlock()
 		defer wireConn.clearKey()
+		err := extension.Do("SOCKS5 TLS wire preamble", wireConn.initializeServer)
+		select {
+		case preambleResult <- err:
+		case <-abandoned:
+			return
+		}
+		if err != nil {
+			return
+		}
 		conn := tls.Server(wireConn, s.tlsConfig)
 		handshakeCtx, cancel := context.WithDeadline(ctx, deadline)
-		err := extension.Do("SOCKS5 TLS server handshake", func() error {
+		err = extension.Do("SOCKS5 TLS server handshake", func() error {
 			if preambleDeadline.Before(deadline) {
-				if err := raw.SetReadDeadline(preambleDeadline); err != nil {
-					return fmt.Errorf("set wire preamble read deadline: %w", err)
-				}
-				if err := wireConn.initializeServer(); err != nil {
-					return fmt.Errorf("validate wire preamble: %w", err)
-				}
-				if err := raw.SetReadDeadline(deadline); err != nil {
-					return fmt.Errorf("restore TLS negotiation read deadline: %w", err)
+				if err := raw.SetDeadline(deadline); err != nil {
+					return fmt.Errorf("restore TLS negotiation deadline: %w", err)
 				}
 			}
 			return conn.HandshakeContext(handshakeCtx)
@@ -647,23 +651,40 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 		}
 	}()
 	defer close(abandoned)
-	timer := time.NewTimer(time.Until(deadline))
+	timer := time.NewTimer(time.Until(preambleDeadline))
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		_ = raw.Close()
-		return nil, ctx.Err()
-	case <-s.closed:
-		_ = raw.Close()
-		return nil, net.ErrClosed
-	case <-timer.C:
-		_ = raw.Close()
-		return nil, context.DeadlineExceeded
-	case result := <-resultCh:
-		if result.err != nil {
+	preambleAccepted := false
+	timeoutErr := context.DeadlineExceeded
+	for {
+		select {
+		case <-ctx.Done():
 			_ = raw.Close()
+			return nil, ctx.Err()
+		case <-s.closed:
+			_ = raw.Close()
+			return nil, net.ErrClosed
+		case err := <-preambleResult:
+			if err != nil {
+				// Keep the admission lease until the same deadline as an incomplete preamble.
+				timeoutErr = fmt.Errorf("validate wire preamble: %w", err)
+				continue
+			}
+			preambleAccepted = true
+			timer.Reset(time.Until(deadline))
+		case <-timer.C:
+			if tcp, ok := raw.(interface{ SetLinger(int) error }); !preambleAccepted && ok {
+				if err := tcp.SetLinger(0); err != nil {
+					timeoutErr = errors.Join(timeoutErr, err)
+				}
+			}
+			_ = raw.Close()
+			return nil, timeoutErr
+		case result := <-resultCh:
+			if result.err != nil {
+				_ = raw.Close()
+			}
+			return result.conn, result.err
 		}
-		return result.conn, result.err
 	}
 }
 
