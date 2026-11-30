@@ -217,6 +217,10 @@ func newWireCodec(profile WireProfile, secret []byte, identity string, random io
 }
 
 func (c *wireCodec) seal(packet []byte, direction byte) ([]byte, bool) {
+	return c.sealWithState(packet, direction, nil)
+}
+
+func (c *wireCodec) sealWithState(packet []byte, direction byte, sendState *wireSendState) ([]byte, bool) {
 	if c == nil {
 		return append([]byte(nil), packet...), true
 	}
@@ -232,7 +236,7 @@ func (c *wireCodec) seal(packet []byte, direction byte) ([]byte, bool) {
 		c.mu.Unlock()
 		return nil, false
 	}
-	state, ok := c.sendStateLocked(direction, epoch)
+	state, ok := c.sendStateLocked(direction, epoch, sendState)
 	if !ok {
 		c.mu.Unlock()
 		return nil, false
@@ -695,11 +699,14 @@ func (o *wireReceiveOwner) pruneRetired(current uint32) {
 	}
 }
 
-func (c *wireCodec) sendStateLocked(direction byte, epoch uint32) (*wireSendState, bool) {
+func (c *wireCodec) sendStateLocked(direction byte, epoch uint32, state *wireSendState) (*wireSendState, bool) {
 	if direction != wireDirectionClient && direction != wireDirectionServer {
 		return nil, false
 	}
-	if state := c.senders[direction]; state != nil && state.epoch == epoch && state.sequence < wireRecordsPerKey {
+	if state == nil {
+		state = c.senders[direction]
+	}
+	if state != nil && state.aead != nil && state.epoch == epoch && state.sequence < wireRecordsPerKey {
 		return state, true
 	}
 	var senderID [wireSenderIDSize]byte
@@ -710,8 +717,11 @@ func (c *wireCodec) sendStateLocked(direction byte, epoch uint32) (*wireSendStat
 	if !ok {
 		return nil, false
 	}
-	state := &wireSendState{epoch: epoch, senderID: senderID, aead: aead}
-	c.senders[direction] = state
+	if state == nil {
+		state = new(wireSendState)
+		c.senders[direction] = state
+	}
+	*state = wireSendState{epoch: epoch, senderID: senderID, aead: aead}
 	return state, true
 }
 
@@ -1004,6 +1014,8 @@ type wireBatchConn struct {
 	readScope      wireReceiveScope
 	receiveOwner   *wireReceiveOwner
 	dataPhase      bool // set after the handshake reader stops
+
+	serverSendState wireSendState // guarded by codec.mu
 }
 
 func newWireBatchConn(inner batchConn, codec *wireCodec, mode udptlsMode) batchConn {
@@ -1199,8 +1211,12 @@ func (c *wireBatchConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []i
 	defer c.ReleaseQueuedBytes(scratchBytes)
 	packets := make([][]byte, len(bufs))
 	packetSizes := make([]int, len(bufs))
+	var sendState *wireSendState
+	if c.writeDirection == wireDirectionServer {
+		sendState = &c.serverSendState
+	}
 	for i := range bufs {
-		sealed, ok := c.codec.seal(bufs[i][:sizes[i]], c.writeDirection)
+		sealed, ok := c.codec.sealWithState(bufs[i][:sizes[i]], c.writeDirection, sendState)
 		if !ok {
 			return 0, errors.New("TalariaUDP wire nonce generation failed")
 		}
