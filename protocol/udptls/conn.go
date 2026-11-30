@@ -44,6 +44,7 @@ const (
 	// the RFC 9001 AES-GCM confidentiality bound for 64 KiB packets, the
 	// tightest limit among the supported suites.
 	udptlsPacketsPerEpoch = 1 << 22
+	udptlsMaxEpochAge     = time.Hour
 
 	// udptlsMaxEpochSkew bounds how far ahead of the current receive epoch a
 	// record may claim to be. Deriving the next epoch costs an HKDF expansion and
@@ -100,6 +101,7 @@ type udptlsConn struct {
 	spec            udptlsCipherSpec
 	sendKey         []byte
 	sendEpoch       uint32
+	sendEpochStart  time.Time
 	recvKey         []byte
 	recvEpoch       uint32
 	recvPrevAEAD    cipher.AEAD
@@ -218,6 +220,7 @@ func newTalariaUDPConn(inner batchConn, material udptlsSessionMaterial, cipherSu
 		recvSalt:       material.recvSalt,
 		spec:           spec,
 		sendKey:        append([]byte(nil), material.sendKey...),
+		sendEpochStart: time.Now(),
 		recvKey:        append([]byte(nil), material.recvKey...),
 		// The integrity limit bounds forged packets that fail authentication.
 		// Using the real per-suite RFC 9001 value matters: a much lower bound
@@ -1406,17 +1409,16 @@ func (c *udptlsConn) advanceSendEpochLocked() error {
 	c.sendKey = next
 	c.sendAEAD = aead
 	c.sendEpoch++
+	c.sendEpochStart = time.Now()
 	c.writeSeq = 0
 	return nil
 }
 
 // nextSendRecordLocked reserves the epoch and sequence for one outbound record,
-// advancing the epoch first when the current key has protected its budget.
+// advancing one epoch if the current key reaches its record or age limit.
 // Callers hold writeMu.
 func (c *udptlsConn) nextSendRecordLocked() (epoch, sequence uint32, err error) {
-	// The rekey decision lives here rather than in the nonce arithmetic, so the
-	// trigger can become time- or volume-based without touching the record format.
-	if c.writeSeq >= udptlsPacketsPerEpoch {
+	if c.writeSeq >= udptlsPacketsPerEpoch || time.Since(c.sendEpochStart) >= udptlsMaxEpochAge {
 		if err := c.advanceSendEpochLocked(); err != nil {
 			return 0, 0, err
 		}
