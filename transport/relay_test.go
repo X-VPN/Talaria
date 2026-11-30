@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/X-VPN/Talaria/internal/extension"
@@ -52,6 +53,23 @@ func TestRelayDoesNotHideCopyErrorBehindCloseWriteError(t *testing.T) {
 	if err := Relay(context.Background(), left, right); !errors.Is(err, copyErr) {
 		t.Fatalf("Relay error = %v, want %v", err, copyErr)
 	}
+}
+
+func TestRelayClosesAfterHalfCloseTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		start := time.Now()
+		if err := Relay(ctx, &scriptedRelayConn{readErr: io.EOF}, conn); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Second {
+			t.Fatalf("half-close lasted %v, want 5s", elapsed)
+		}
+	})
 }
 
 type panicReadConn struct {
