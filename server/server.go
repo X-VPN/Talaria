@@ -32,6 +32,9 @@ const (
 
 // Start validates cfg before allocating server resources or starting a listener.
 func Start(ctx context.Context, cfg Config) (*Server, error) {
+	if err := applyCoreDumpPolicy(cfg.SkipCoreDumpSetup); err != nil {
+		return nil, fmt.Errorf("Talaria server: disable process core dumps: %w", err)
+	}
 	protocol, err := client.ParseProtocol(string(cfg.Protocol))
 	if err != nil {
 		return nil, fmt.Errorf("Talaria server: %w", err)
