@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -17,26 +18,27 @@ import (
 	gosocks5 "github.com/things-go/go-socks5"
 )
 
-func TestServerAbortsUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
+func TestServerClosesUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		handshake time.Duration
+		jitter    time.Duration
 		early     func(net.Conn) error
-		want      time.Duration
 		wantErr   error
 	}{
-		{"incomplete", 10 * time.Second, nil, 2 * time.Second, nil},
-		{"early EOF", 10 * time.Second, net.Conn.Close, 2 * time.Second, io.EOF},
-		{"wrong wire key", 10 * time.Second, func(c net.Conn) error {
-			return wrapClientWire(c, &wireKey{1}).initializeClient()
-		}, 2 * time.Second, errInvalidWirePreamble},
-		{"shorter handshake deadline", time.Second, nil, time.Second, nil},
+		{"incomplete", 10 * time.Second, 500 * time.Millisecond, nil, nil},
+		{"early EOF", 10 * time.Second, 1250 * time.Millisecond, net.Conn.Close, io.EOF},
+		{"wrong wire key", 10 * time.Second, 1750 * time.Millisecond, func(c net.Conn) error {
+			return wrapClientWire(c, &wireKey{1}).initializeClient(rand.IntN)
+		}, errInvalidWirePreamble},
+		{"handshake deadline within jitter window", 3 * time.Second, 750 * time.Millisecond, nil, nil},
+		{"shorter handshake deadline", time.Second, 0, nil, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				conn, peer := net.Pipe()
 				defer peer.Close()
-				raw := &lingerRecordingConn{Conn: conn, linger: -1}
+				raw := &lingerRecordingConn{Conn: conn}
 				server := &Server{
 					wireKey:          &wireKey{},
 					wireReplay:       newWireReplayCache(1, 1),
@@ -45,10 +47,18 @@ func TestServerAbortsUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 					handshakeWorkers: make(chan struct{}, 1),
 				}
 				start := time.Now()
+				minWait := min(2*time.Second, tt.handshake)
+				maxWait := min(4*time.Second, tt.handshake)
+				randN := func(n time.Duration) time.Duration {
+					if want := maxWait - minWait + time.Nanosecond; n != want {
+						t.Errorf("jitter bound = %v, want %v", n, want)
+					}
+					return tt.jitter
+				}
 				done := make(chan error, 1)
 				go func() {
 					defer conn.Close()
-					done <- server.serveConn(t.Context(), raw, nil, nil)
+					done <- server.serveConn(t.Context(), raw, nil, nil, randN)
 				}()
 				if tt.early != nil {
 					time.Sleep(100 * time.Millisecond)
@@ -63,8 +73,12 @@ func TestServerAbortsUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 				if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
 					t.Fatalf("serve connection error = %v, want %v", err, tt.wantErr)
 				}
-				if !raw.resetOnClose || raw.closedAt.Sub(start) != tt.want {
-					t.Fatalf("closed after %v with reset=%v, want %v with reset", raw.closedAt.Sub(start), raw.resetOnClose, tt.want)
+				if raw.lingerSet {
+					t.Fatal("server changed TCP linger before closing")
+				}
+				want := start.Add(minWait + tt.jitter)
+				if !raw.deadline.Equal(want) || !raw.closedAt.Equal(want) {
+					t.Fatalf("socket deadline = %v, closed at %v, want both %v", raw.deadline, raw.closedAt, want)
 				}
 			})
 		})
@@ -90,14 +104,14 @@ func TestServerCompletesTLSAfterPreambleDeadline(t *testing.T) {
 			defer conn.Close()
 			done <- server.serveConn(t.Context(), conn, coretransport.ControlHandlerFunc(func(context.Context, net.Conn) error {
 				return nil
-			}), nil)
+			}), nil, rand.N[time.Duration])
 		}()
 
 		wire := wrapClientWire(peer, key)
-		if err := wire.initializeClient(); err != nil {
+		if err := wire.initializeClient(rand.IntN); err != nil {
 			t.Fatalf("send valid preamble: %v", err)
 		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(5 * time.Second)
 		client := tls.Client(wire, clientTLS)
 		if err := client.Handshake(); err != nil {
 			t.Fatalf("TLS handshake after preamble deadline: %v", err)
@@ -113,18 +127,22 @@ func TestServerCompletesTLSAfterPreambleDeadline(t *testing.T) {
 
 type lingerRecordingConn struct {
 	net.Conn
-	linger       int
-	resetOnClose bool
-	closedAt     time.Time
+	lingerSet bool
+	deadline  time.Time
+	closedAt  time.Time
 }
 
-func (c *lingerRecordingConn) SetLinger(seconds int) error {
-	c.linger = seconds
+func (c *lingerRecordingConn) SetDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetDeadline(deadline)
+}
+
+func (c *lingerRecordingConn) SetLinger(int) error {
+	c.lingerSet = true
 	return nil
 }
 
 func (c *lingerRecordingConn) Close() error {
-	c.resetOnClose = c.linger == 0
 	c.closedAt = time.Now()
 	return c.Conn.Close()
 }
@@ -135,7 +153,7 @@ func TestServerRejectsNegotiationDeadlineSetupFailureBeforeHandshake(t *testing.
 	serverTLS, _ := testTLSConfigs(t)
 	server := &Server{tlsConfig: serverTLS, handshakeTimeout: time.Second}
 
-	err := server.serveConn(context.Background(), raw, nil, &admissionLease{})
+	err := server.serveConn(context.Background(), raw, nil, &admissionLease{}, rand.N[time.Duration])
 	if !errors.Is(err, want) {
 		t.Fatalf("serve connection error = %v, want %v", err, want)
 	}
@@ -172,7 +190,7 @@ func TestServerRejectsControlDeadlineResetFailure(t *testing.T) {
 		done <- server.serveConn(context.Background(), serverConn, coretransport.ControlHandlerFunc(func(context.Context, net.Conn) error {
 			handlerCalled = true
 			return nil
-		}), &admissionLease{})
+		}), &admissionLease{}, rand.N[time.Duration])
 	}()
 
 	clientConn := tls.Client(wrapClientWire(clientRaw, testWireKey(t)), clientTLS)

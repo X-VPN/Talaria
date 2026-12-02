@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -38,7 +39,8 @@ import (
 
 const (
 	defaultHandshakeTimeout      = 10 * time.Second
-	wirePreambleTimeout          = 2 * time.Second
+	minWirePreambleTimeout       = 2 * time.Second
+	maxWirePreambleTimeout       = 4 * time.Second
 	defaultSessionCleanupWorkers = 256
 	defaultFlowReclaimWorkers    = 8
 	defaultFlowReclaimQueue      = 256
@@ -474,7 +476,7 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 			defer lease.release()
 			defer s.trackConn(raw, false)
 			defer func() { _ = extension.Do("SOCKS5 TLS connection close", raw.Close) }()
-			_ = s.serveConn(ctx, raw, control, lease)
+			_ = s.serveConn(ctx, raw, control, lease, rand.N[time.Duration])
 		}()
 	}
 }
@@ -548,12 +550,14 @@ func (s *Server) Close() error {
 	return closeErr
 }
 
-func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransport.ControlHandler, lease *admissionLease) (err error) {
+func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransport.ControlHandler, lease *admissionLease, randN func(time.Duration) time.Duration) (err error) {
 	defer extension.Recover("SOCKS5 TLS control handler", &err)
 	defer lease.releasePending()
 	started := time.Now()
 	deadline := started.Add(s.handshakeTimeout)
-	preambleDeadline := started.Add(min(wirePreambleTimeout, s.handshakeTimeout))
+	minWait := min(minWirePreambleTimeout, s.handshakeTimeout)
+	maxWait := min(maxWirePreambleTimeout, s.handshakeTimeout)
+	preambleDeadline := started.Add(minWait + randN(maxWait-minWait+time.Nanosecond))
 	if err := raw.SetDeadline(preambleDeadline); err != nil {
 		return fmt.Errorf("set wire preamble deadline: %w", err)
 	}
@@ -653,7 +657,6 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 	defer close(abandoned)
 	timer := time.NewTimer(time.Until(preambleDeadline))
 	defer timer.Stop()
-	preambleAccepted := false
 	timeoutErr := context.DeadlineExceeded
 	for {
 		select {
@@ -669,14 +672,8 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 				timeoutErr = fmt.Errorf("validate wire preamble: %w", err)
 				continue
 			}
-			preambleAccepted = true
 			timer.Reset(time.Until(deadline))
 		case <-timer.C:
-			if tcp, ok := raw.(interface{ SetLinger(int) error }); !preambleAccepted && ok {
-				if err := tcp.SetLinger(0); err != nil {
-					timeoutErr = errors.Join(timeoutErr, err)
-				}
-			}
 			_ = raw.Close()
 			return nil, timeoutErr
 		case result := <-resultCh:
