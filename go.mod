@@ -1,6 +1,6 @@
 module github.com/X-VPN/Talaria
 
-go 1.26.6
+go 1.26.10
 
 require (
 	github.com/things-go/go-socks5 v0.1.1

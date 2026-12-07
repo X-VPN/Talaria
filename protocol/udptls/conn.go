@@ -44,6 +44,7 @@ const (
 	// the RFC 9001 AES-GCM confidentiality bound for 64 KiB packets, the
 	// tightest limit among the supported suites.
 	udptlsPacketsPerEpoch = 1 << 22
+	udptlsMaxEpochAge     = time.Hour
 
 	// udptlsMaxEpochSkew bounds how far ahead of the current receive epoch a
 	// record may claim to be. Deriving the next epoch costs an HKDF expansion and
@@ -100,6 +101,7 @@ type udptlsConn struct {
 	spec            udptlsCipherSpec
 	sendKey         []byte
 	sendEpoch       uint32
+	sendEpochStart  time.Time
 	recvKey         []byte
 	recvEpoch       uint32
 	recvPrevAEAD    cipher.AEAD
@@ -162,6 +164,7 @@ type udptlsEncryptedPacket struct {
 	buf      []byte
 	n        int
 	reserved int64
+	wire     wireReceiveRecord
 	// pooled means encPool owns the backing array and its maxCipher reservation.
 	pooled bool
 }
@@ -217,6 +220,7 @@ func newTalariaUDPConn(inner batchConn, material udptlsSessionMaterial, cipherSu
 		recvSalt:       material.recvSalt,
 		spec:           spec,
 		sendKey:        append([]byte(nil), material.sendKey...),
+		sendEpochStart: time.Now(),
 		recvKey:        append([]byte(nil), material.recvKey...),
 		// The integrity limit bounds forged packets that fail authentication.
 		// Using the real per-suite RFC 9001 value matters: a much lower bound
@@ -233,6 +237,9 @@ func newTalariaUDPConn(inner batchConn, material udptlsSessionMaterial, cipherSu
 	poolSize := c.resolvePipelineSize()
 	c.encPool = make(chan []byte, poolSize)
 	c.plainPool = make(chan []byte, poolSize)
+	if wire, ok := inner.(*wireBatchConn); ok && wire.receiveOwner != nil {
+		wire.dataPhase = true
+	}
 	return c, nil
 }
 
@@ -259,6 +266,9 @@ func (c *udptlsConn) Read(p []byte) (int, error) {
 
 func (c *udptlsConn) Write(p []byte) (int, error) {
 	n, err := c.WriteBatch(context.Background(), [][]byte{p}, []int{len(p)})
+	if n == 1 && errors.Is(err, udpsession.ErrDatagramWrite) {
+		return len(p), err
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -602,7 +612,8 @@ func (c *udptlsConn) readPreAuthBatch(ctx context.Context, bufs [][]byte, sizes 
 		}
 		innerBufs := [1][]byte{encBuf}
 		innerSizes := [1]int{}
-		n, err := c.inner.ReadBatch(ctx, innerBufs[:], innerSizes[:])
+		var records [1]wireReceiveRecord
+		n, err := c.readEncryptedBatch(ctx, innerBufs[:], innerSizes[:], records[:])
 		if err != nil {
 			c.putEncBuf(encBuf)
 			return 0, err
@@ -615,7 +626,7 @@ func (c *udptlsConn) readPreAuthBatch(ctx context.Context, bufs [][]byte, sizes 
 			c.putEncBuf(encBuf)
 			continue
 		}
-		encrypted := udptlsEncryptedPacket{buf: encBuf, n: innerSizes[0], pooled: true}
+		encrypted := udptlsEncryptedPacket{buf: encBuf, n: innerSizes[0], pooled: true, wire: records[0]}
 		plain, keep, err := c.decryptPacket(encrypted)
 		c.releaseEncryptedPacket(encrypted)
 		if err != nil {
@@ -734,6 +745,13 @@ func (c *udptlsConn) copyPlainPacket(bufs [][]byte, sizes []int, outIdx int, pkt
 	return outIdx + 1, nil
 }
 
+func (c *udptlsConn) readEncryptedBatch(ctx context.Context, bufs [][]byte, sizes []int, records []wireReceiveRecord) (int, error) {
+	if wire, ok := c.inner.(*wireBatchConn); ok && wire.receiveOwner != nil {
+		return wire.readBatch(ctx, bufs, sizes, records)
+	}
+	return c.inner.ReadBatch(ctx, bufs, sizes)
+}
+
 func (c *udptlsConn) readPacketLoop(ctx context.Context, out chan<- udptlsEncryptedPacket) {
 	defer c.readWG.Done()
 	defer close(out)
@@ -760,6 +778,7 @@ func (c *udptlsConn) readPacketLoop(ctx context.Context, out chan<- udptlsEncryp
 	batchN := c.limitBatch(c.batchSize)
 	bufs := make([][]byte, batchN)
 	sizes := make([]int, batchN)
+	records := make([]wireReceiveRecord, batchN)
 	for {
 		if err := ctx.Err(); err != nil {
 			return
@@ -784,7 +803,7 @@ func (c *udptlsConn) readPacketLoop(ctx context.Context, out chan<- udptlsEncryp
 			}
 			continue
 		}
-		n, err := c.inner.ReadBatch(ctx, bufs[:acquired], sizes[:acquired])
+		n, err := c.readEncryptedBatch(ctx, bufs[:acquired], sizes[:acquired], records[:acquired])
 		if err != nil {
 			c.releaseUnreadBuffers(bufs[:acquired])
 			if ctx.Err() != nil {
@@ -814,7 +833,8 @@ func (c *udptlsConn) readPacketLoop(ctx context.Context, out chan<- udptlsEncryp
 			}
 		}
 		for i := 0; i < n; i++ {
-			pkt := udptlsEncryptedPacket{buf: bufs[i], n: sizes[i], pooled: true}
+			pkt := udptlsEncryptedPacket{buf: bufs[i], n: sizes[i], pooled: true, wire: records[i]}
+			records[i] = wireReceiveRecord{}
 			bufs[i] = nil
 			if !c.reserveEncryptedPacket(&pkt) {
 				c.putEncBuf(pkt.buf)
@@ -999,19 +1019,20 @@ func (c *udptlsConn) decryptPacket(pkt udptlsEncryptedPacket) (udptlsPlainPacket
 		// a spoofed epoch must not be able to retire the live receive key.
 		return udptlsPlainPacket{}, false, nil
 	}
-	if commitEpoch != nil {
-		commitEpoch()
-	}
-	// After a commit the record's epoch is the current one; a retained record from
-	// the previous epoch is checked against that epoch's own window.
 	replay := &c.replay
-	if epoch != c.recvEpoch {
+	if epoch < c.recvEpoch {
 		replay = &c.replayPrev
 	}
-	if !replay.Accept(uint64(sequence)) {
+	// A new data epoch starts with an empty replay window. Check the current
+	// and previous windows without advancing them until the wire record commits.
+	if (commitEpoch == nil && !replay.CanAccept(uint64(sequence))) || !pkt.wire.accept() {
 		c.putPlainBuf(plainBuf)
 		return udptlsPlainPacket{}, false, nil
 	}
+	if commitEpoch != nil {
+		commitEpoch()
+	}
+	replay.Accept(uint64(sequence))
 	if c.activityMarker != nil {
 		c.activityMarker.MarkActive()
 	}
@@ -1388,17 +1409,16 @@ func (c *udptlsConn) advanceSendEpochLocked() error {
 	c.sendKey = next
 	c.sendAEAD = aead
 	c.sendEpoch++
+	c.sendEpochStart = time.Now()
 	c.writeSeq = 0
 	return nil
 }
 
 // nextSendRecordLocked reserves the epoch and sequence for one outbound record,
-// advancing the epoch first when the current key has protected its budget.
+// advancing one epoch if the current key reaches its record or age limit.
 // Callers hold writeMu.
 func (c *udptlsConn) nextSendRecordLocked() (epoch, sequence uint32, err error) {
-	// The rekey decision lives here rather than in the nonce arithmetic, so the
-	// trigger can become time- or volume-based without touching the record format.
-	if c.writeSeq >= udptlsPacketsPerEpoch {
+	if c.writeSeq >= udptlsPacketsPerEpoch || time.Since(c.sendEpochStart) >= udptlsMaxEpochAge {
 		if err := c.advanceSendEpochLocked(); err != nil {
 			return 0, 0, err
 		}

@@ -13,9 +13,9 @@
 // independent per-direction keys and nonce salts. Each datagram carries a
 // monotonic counter that forms the nonce and is authenticated as additional
 // data; packets are authenticated before they are parsed or forwarded, and a
-// replay window rejects duplicates and stale records. Keys ratchet forward at a
-// fixed counter interval, so a long-lived tunnel never reaches an AEAD usage
-// limit, and an earlier generation cannot be derived from a later one.
+// replay window rejects duplicates and stale records. Before sending, a key
+// ratchets forward if it has reached its record limit or is an hour old.
+// An earlier key generation cannot be derived from a later one.
 package udptls
 
 import (

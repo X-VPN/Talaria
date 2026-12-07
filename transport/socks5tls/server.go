@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -38,6 +39,8 @@ import (
 
 const (
 	defaultHandshakeTimeout      = 10 * time.Second
+	minWirePreambleTimeout       = 2 * time.Second
+	maxWirePreambleTimeout       = 4 * time.Second
 	defaultSessionCleanupWorkers = 256
 	defaultFlowReclaimWorkers    = 8
 	defaultFlowReclaimQueue      = 256
@@ -396,6 +399,7 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 		}
 	}()
 
+	var acceptDelay time.Duration
 	for {
 		var raw net.Conn
 		err := extension.Do("SOCKS5 TLS listener accept", func() error {
@@ -407,7 +411,29 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 			if !extension.IsNil(raw) {
 				_ = extension.Do("SOCKS5 TLS failed accepted connection close", raw.Close)
 			}
-			if ctx.Err() != nil || s.isClosed() || errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil {
+				// Close active connections before the deferred worker wait.
+				_ = s.Close()
+				return nil
+			}
+			if s.isClosed() || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			if isRetryableAcceptError(err) {
+				if acceptDelay == 0 {
+					acceptDelay = 10 * time.Millisecond
+				} else {
+					acceptDelay = min(2*acceptDelay, time.Second)
+				}
+				timer := time.NewTimer(acceptDelay)
+				select {
+				case <-timer.C:
+					continue
+				case <-ctx.Done():
+				case <-s.closed:
+				}
+				timer.Stop()
+				_ = s.Close()
 				return nil
 			}
 			_ = s.Close()
@@ -417,6 +443,7 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 			_ = s.Close()
 			return errors.New("SOCKS5 TLS listener returned a nil connection")
 		}
+		acceptDelay = 0
 		var remote net.Addr
 		if err := extension.Run("SOCKS5 TLS accepted connection remote address", func() {
 			remote = raw.RemoteAddr()
@@ -449,7 +476,7 @@ func (s *Server) Serve(ctx context.Context, control coretransport.ControlHandler
 			defer lease.release()
 			defer s.trackConn(raw, false)
 			defer func() { _ = extension.Do("SOCKS5 TLS connection close", raw.Close) }()
-			_ = s.serveConn(ctx, raw, control, lease)
+			_ = s.serveConn(ctx, raw, control, lease, rand.N[time.Duration])
 		}()
 	}
 }
@@ -523,18 +550,22 @@ func (s *Server) Close() error {
 	return closeErr
 }
 
-func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransport.ControlHandler, lease *admissionLease) (err error) {
+func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransport.ControlHandler, lease *admissionLease, randN func(time.Duration) time.Duration) (err error) {
 	defer extension.Recover("SOCKS5 TLS control handler", &err)
 	defer lease.releasePending()
-	deadline := time.Now().Add(s.handshakeTimeout)
-	if err := raw.SetDeadline(deadline); err != nil {
-		return fmt.Errorf("set TLS negotiation deadline: %w", err)
+	started := time.Now()
+	deadline := started.Add(s.handshakeTimeout)
+	minWait := min(minWirePreambleTimeout, s.handshakeTimeout)
+	maxWait := min(maxWirePreambleTimeout, s.handshakeTimeout)
+	preambleDeadline := started.Add(minWait + randN(maxWait-minWait+time.Nanosecond))
+	if err := raw.SetDeadline(preambleDeadline); err != nil {
+		return fmt.Errorf("set wire preamble deadline: %w", err)
 	}
 	source := ""
 	if lease != nil {
 		source = lease.source
 	}
-	conn, err := s.handshakeConn(ctx, raw, source)
+	conn, err := s.handshakeConn(ctx, raw, source, preambleDeadline, deadline)
 	if err != nil {
 		return err
 	}
@@ -572,7 +603,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransp
 	}
 }
 
-func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string) (*tls.Conn, error) {
+func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string, preambleDeadline, deadline time.Time) (*tls.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -588,6 +619,7 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string)
 		conn *tls.Conn
 		err  error
 	}
+	preambleResult := make(chan error)
 	resultCh := make(chan result)
 	abandoned := make(chan struct{})
 	go func() {
@@ -595,9 +627,24 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string)
 		s.wireKeyMu.RLock()
 		wireConn := wrapServerWire(raw, s.wireKey, s.wireReplay, source, s.now)
 		s.wireKeyMu.RUnlock()
+		defer wireConn.clearKey()
+		err := extension.Do("SOCKS5 TLS wire preamble", wireConn.initializeServer)
+		select {
+		case preambleResult <- err:
+		case <-abandoned:
+			return
+		}
+		if err != nil {
+			return
+		}
 		conn := tls.Server(wireConn, s.tlsConfig)
-		handshakeCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout)
-		err := extension.Do("SOCKS5 TLS server handshake", func() error {
+		handshakeCtx, cancel := context.WithDeadline(ctx, deadline)
+		err = extension.Do("SOCKS5 TLS server handshake", func() error {
+			if preambleDeadline.Before(deadline) {
+				if err := raw.SetDeadline(deadline); err != nil {
+					return fmt.Errorf("restore TLS negotiation deadline: %w", err)
+				}
+			}
 			return conn.HandshakeContext(handshakeCtx)
 		})
 		cancel()
@@ -608,23 +655,33 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string)
 		}
 	}()
 	defer close(abandoned)
-	timer := time.NewTimer(s.handshakeTimeout)
+	timer := time.NewTimer(time.Until(preambleDeadline))
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		_ = raw.Close()
-		return nil, ctx.Err()
-	case <-s.closed:
-		_ = raw.Close()
-		return nil, net.ErrClosed
-	case <-timer.C:
-		_ = raw.Close()
-		return nil, context.DeadlineExceeded
-	case result := <-resultCh:
-		if result.err != nil {
+	timeoutErr := context.DeadlineExceeded
+	for {
+		select {
+		case <-ctx.Done():
 			_ = raw.Close()
+			return nil, ctx.Err()
+		case <-s.closed:
+			_ = raw.Close()
+			return nil, net.ErrClosed
+		case err := <-preambleResult:
+			if err != nil {
+				// Keep the admission lease until the same deadline as an incomplete preamble.
+				timeoutErr = fmt.Errorf("validate wire preamble: %w", err)
+				continue
+			}
+			timer.Reset(time.Until(deadline))
+		case <-timer.C:
+			_ = raw.Close()
+			return nil, timeoutErr
+		case result := <-resultCh:
+			if result.err != nil {
+				_ = raw.Close()
+			}
+			return result.conn, result.err
 		}
-		return result.conn, result.err
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/X-VPN/Talaria/internal/extension"
@@ -51,6 +52,73 @@ func TestRelayDoesNotHideCopyErrorBehindCloseWriteError(t *testing.T) {
 
 	if err := Relay(context.Background(), left, right); !errors.Is(err, copyErr) {
 		t.Fatalf("Relay error = %v, want %v", err, copyErr)
+	}
+}
+
+func TestRelayClosesAfterHalfCloseTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		start := time.Now()
+		if err := Relay(ctx, &scriptedRelayConn{readErr: io.EOF}, conn); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Second {
+			t.Fatalf("half-close lasted %v, want 5s", elapsed)
+		}
+	})
+}
+
+func TestRelayClosesAfterOneMinuteIdle(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		transfer bool
+	}{
+		{"idle from start", false},
+		{"idle after traffic", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				left, leftPeer := net.Pipe()
+				right, rightPeer := net.Pipe()
+				defer leftPeer.Close()
+				defer rightPeer.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- Relay(ctx, left, right) }()
+
+				var buf [1]byte
+				if tt.transfer {
+					for _, peers := range [][2]net.Conn{{leftPeer, rightPeer}, {rightPeer, leftPeer}} {
+						time.Sleep(40 * time.Second)
+						if _, err := peers[0].Write([]byte{42}); err != nil {
+							t.Fatal(err)
+						}
+						// Delay the receiver so the relay's read and write finish 40s apart.
+						time.Sleep(40 * time.Second)
+						if _, err := io.ReadFull(peers[1], buf[:]); err != nil || buf[0] != 42 {
+							t.Fatalf("forwarded byte = %d, error = %v", buf[0], err)
+						}
+					}
+				}
+				lastActivity := time.Now()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if elapsed := time.Since(lastActivity); elapsed != time.Minute {
+					t.Fatalf("idle duration = %v, want 1m", elapsed)
+				}
+				for _, peer := range []net.Conn{leftPeer, rightPeer} {
+					if _, err := peer.Read(buf[:]); err != io.EOF {
+						t.Fatalf("peer read after idle timeout = %v, want EOF", err)
+					}
+				}
+			})
+		})
 	}
 }
 
