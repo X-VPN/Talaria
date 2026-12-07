@@ -16,7 +16,7 @@ const (
 	defaultMaxConnections            = 4096
 	defaultMaxConnectionsPerSourceIP = 1024
 	defaultMaxPendingHandshakes      = 512
-	defaultMaxPendingPerSourceIP     = 64
+	defaultMaxPendingPerSourceIP     = 32
 	maxAdmissionLimit                = 1 << 20
 )
 

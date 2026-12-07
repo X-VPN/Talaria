@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -22,11 +23,15 @@ import (
 
 const (
 	minimumWireSecretSize      = 32
+	wirePreambleLengthSize     = 2
 	wirePreambleTimeSize       = 8
 	wirePreambleRandomSize     = 16
 	wirePreambleNonceSize      = wirePreambleTimeSize + wirePreambleRandomSize
 	wirePreambleTagSize        = 16
-	wirePreambleSize           = wirePreambleNonceSize + wirePreambleTagSize
+	wirePreambleTagOffset      = wirePreambleLengthSize + wirePreambleNonceSize
+	wirePreambleMinSize        = wirePreambleTagOffset + wirePreambleTagSize
+	wirePreambleMaxPadding     = 511
+	wirePreambleMaxSize        = wirePreambleMinSize + wirePreambleMaxPadding
 	wirePreambleValidity       = time.Minute
 	defaultWireReplayCacheSize = 1 << 16
 	defaultWireReplayPerSource = 1 << 12
@@ -202,13 +207,13 @@ func (c *obfuscatedConn) ensureReadReady() error {
 
 func (c *obfuscatedConn) ensureWriteReady() error {
 	if c.role == wireRoleClient {
-		return c.initializeClient()
+		return c.initializeClient(randv2.IntN)
 	}
 	<-c.ready
 	return c.initErr
 }
 
-func (c *obfuscatedConn) initializeClient() error {
+func (c *obfuscatedConn) initializeClient(randN func(int) int) error {
 	c.initMu.Lock()
 	if c.started {
 		c.initMu.Unlock()
@@ -228,14 +233,18 @@ func (c *obfuscatedConn) initializeClient() error {
 		c.initErr = errInvalidWirePreamble
 		return c.initErr
 	}
-	preamble := make([]byte, wirePreambleSize)
-	if _, err := io.ReadFull(rand.Reader, preamble[:wirePreambleRandomSize]); err != nil {
+	paddingSize := randN(wirePreambleMaxPadding + 1)
+	preamble := make([]byte, wirePreambleMinSize+paddingSize)
+	// Across 512 possible lengths, each low byte occurs exactly twice.
+	binary.LittleEndian.PutUint16(preamble, uint16(len(preamble)))
+	if _, err := io.ReadFull(rand.Reader, preamble[wirePreambleLengthSize:]); err != nil {
 		c.initErr = err
 		return err
 	}
-	encodeWirePreambleTime(key, preamble[:wirePreambleNonceSize], time.Now())
-	c.writeStream, c.readStream = wireStreams(key, preamble[:wirePreambleNonceSize], wireRoleClient)
-	copy(preamble[wirePreambleNonceSize:], wirePreambleTag(key, preamble[:wirePreambleNonceSize]))
+	nonce := preamble[wirePreambleLengthSize:wirePreambleTagOffset]
+	encodeWirePreambleTime(key, nonce, time.Now())
+	c.writeStream, c.readStream = wireStreams(key, nonce, wireRoleClient)
+	copy(preamble[wirePreambleTagOffset:wirePreambleMinSize], wirePreambleTag(key, preamble))
 	if _, err := writeAllCount(c.Conn, preamble); err != nil {
 		c.initErr = err
 		return err
@@ -259,13 +268,24 @@ func (c *obfuscatedConn) initializeServer() error {
 		close(c.ready)
 		c.initMu.Unlock()
 	}()
-	preamble := make([]byte, wirePreambleSize)
-	if _, err := io.ReadFull(validatingWireReader{c.Conn}, preamble); err != nil {
+	reader := validatingWireReader{c.Conn}
+	var buf [wirePreambleMaxSize]byte
+	if _, err := io.ReadFull(reader, buf[:wirePreambleLengthSize]); err != nil {
 		c.initErr = err
 		return err
 	}
-	nonce := preamble[:wirePreambleNonceSize]
-	if key == nil || !hmac.Equal(preamble[wirePreambleNonceSize:], wirePreambleTag(key, nonce)) {
+	size := binary.LittleEndian.Uint16(buf[:wirePreambleLengthSize])
+	if size < wirePreambleMinSize || size > wirePreambleMaxSize {
+		c.initErr = errInvalidWirePreamble
+		return c.initErr
+	}
+	preamble := buf[:size]
+	if _, err := io.ReadFull(reader, preamble[wirePreambleLengthSize:]); err != nil {
+		c.initErr = err
+		return err
+	}
+	nonce := preamble[wirePreambleLengthSize:wirePreambleTagOffset]
+	if key == nil || !hmac.Equal(preamble[wirePreambleTagOffset:wirePreambleMinSize], wirePreambleTag(key, preamble)) {
 		c.initErr = errInvalidWirePreamble
 		return c.initErr
 	}
@@ -277,10 +297,12 @@ func (c *obfuscatedConn) initializeServer() error {
 	return nil
 }
 
-func wirePreambleTag(key *wireKey, nonce []byte) []byte {
+// Authenticate the length, nonce and padding, skipping the tag field itself.
+func wirePreambleTag(key *wireKey, preamble []byte) []byte {
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write([]byte(wirePreambleDomain))
-	_, _ = mac.Write(nonce)
+	_, _ = mac.Write(preamble[:wirePreambleTagOffset])
+	_, _ = mac.Write(preamble[wirePreambleMinSize:])
 	return mac.Sum(nil)[:wirePreambleTagSize]
 }
 

@@ -112,6 +112,10 @@ func (c *retryServerConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []
 // ReadBatchRetained preserves udpsession's shared byte reservation while the
 // authenticated wrapper validates and hands one packet to the handshake cache.
 func (c *retryServerConn) ReadBatchRetained(ctx context.Context, bufs [][]byte, sizes []int) (int, int64, error) {
+	return c.readBatchRetained(ctx, bufs, sizes, nil)
+}
+
+func (c *retryServerConn) readBatchRetained(ctx context.Context, bufs [][]byte, sizes []int, records []wireReceiveRecord) (int, int64, error) {
 	retainedReader, ok := c.batchConn.(retainedBatchConn)
 	if !ok {
 		n, err := c.ReadBatch(ctx, bufs, sizes)
@@ -121,7 +125,14 @@ func (c *retryServerConn) ReadBatchRetained(ctx context.Context, bufs [][]byte, 
 		return 0, 0, nil
 	}
 	for {
-		n, retained, err := retainedReader.ReadBatchRetained(ctx, bufs[:1], sizes[:1])
+		var n int
+		var retained int64
+		var err error
+		if wire, ok := c.batchConn.(*wireBatchConn); ok {
+			n, retained, err = wire.readBatchRetained(ctx, bufs[:1], sizes[:1], records)
+		} else {
+			n, retained, err = retainedReader.ReadBatchRetained(ctx, bufs[:1], sizes[:1])
+		}
 		if validateErr := validateReadBatch(n, bufs[:1], sizes[:1]); validateErr != nil {
 			if retained > 0 {
 				retainedReader.ReleaseQueuedBytes(retained)

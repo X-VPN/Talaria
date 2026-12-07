@@ -107,6 +107,7 @@ type TunPacketHandlerConfig struct {
 
 type TunPacketHandler struct {
 	device                TunDevice
+	deviceMTU             int
 	cleanup               func() error
 	virtualIPBase         netip.Addr
 	readBufferSize        int
@@ -425,6 +426,7 @@ func NewTunPacketHandler(cfg TunPacketHandlerConfig) (handler *TunPacketHandler,
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &TunPacketHandler{
 		device:                cfg.Device,
+		deviceMTU:             deviceMTU,
 		cleanup:               cfg.Cleanup,
 		virtualIPBase:         cfg.VirtualIPBase,
 		virtualIPPrefix:       cfg.VirtualIPPrefix,
@@ -966,7 +968,7 @@ func (h *TunPacketHandler) getTunIOErr() error {
 }
 
 func (h *TunPacketHandler) enqueuePayloadWrite(ctx context.Context, owner *tunHandlerSession, payload []byte) error {
-	if len(payload) == 0 {
+	if len(payload) == 0 || len(payload) > h.deviceMTU {
 		return nil
 	}
 	retainedBytes := h.writeHeadroom + len(payload)

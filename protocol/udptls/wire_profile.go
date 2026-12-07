@@ -217,6 +217,10 @@ func newWireCodec(profile WireProfile, secret []byte, identity string, random io
 }
 
 func (c *wireCodec) seal(packet []byte, direction byte) ([]byte, bool) {
+	return c.sealWithState(packet, direction, nil)
+}
+
+func (c *wireCodec) sealWithState(packet []byte, direction byte, sendState *wireSendState) ([]byte, bool) {
 	if c == nil {
 		return append([]byte(nil), packet...), true
 	}
@@ -232,7 +236,7 @@ func (c *wireCodec) seal(packet []byte, direction byte) ([]byte, bool) {
 		c.mu.Unlock()
 		return nil, false
 	}
-	state, ok := c.sendStateLocked(direction, epoch)
+	state, ok := c.sendStateLocked(direction, epoch, sendState)
 	if !ok {
 		c.mu.Unlock()
 		return nil, false
@@ -302,12 +306,24 @@ func (c *wireCodec) openInPlaceFrom(packet []byte, direction byte, scope wireRec
 }
 
 func (c *wireCodec) openInPlaceFromOwner(packet []byte, direction byte, scope wireReceiveScope, owner *wireReceiveOwner) ([]byte, bool) {
+	plain, state, sequence, ok := c.openInPlaceAuthenticatedFrom(packet, direction, scope)
+	if !ok {
+		return nil, false
+	}
+	if c != nil && !c.acceptRecordForOwner(state, sequence, owner) {
+		clear(plain)
+		return nil, false
+	}
+	return plain, true
+}
+
+func (c *wireCodec) openInPlaceAuthenticatedFrom(packet []byte, direction byte, scope wireReceiveScope) ([]byte, *wireReceiveState, uint32, bool) {
 	if c == nil {
-		return packet, true
+		return packet, nil, 0, true
 	}
 	state, epoch, sequence, ok := c.openState(packet, direction, scope)
 	if !ok {
-		return nil, false
+		return nil, nil, 0, false
 	}
 	ciphertext := packet[wireHeaderSize:]
 	aad := wireAAD(direction, packet[:wireHeaderSize])
@@ -315,13 +331,9 @@ func (c *wireCodec) openInPlaceFromOwner(packet []byte, direction byte, scope wi
 	plain, err := state.aead.Open(ciphertext[:0], nonce[:], ciphertext, aad[:])
 	if err != nil {
 		clear(plain)
-		return nil, false
+		return nil, nil, 0, false
 	}
-	if !c.acceptRecordForOwner(state, sequence, owner) {
-		clear(plain)
-		return nil, false
-	}
-	return plain, true
+	return plain, state, sequence, true
 }
 
 func (c *wireCodec) openState(packet []byte, direction byte, scope wireReceiveScope) (*wireReceiveState, uint32, uint32, bool) {
@@ -687,11 +699,14 @@ func (o *wireReceiveOwner) pruneRetired(current uint32) {
 	}
 }
 
-func (c *wireCodec) sendStateLocked(direction byte, epoch uint32) (*wireSendState, bool) {
+func (c *wireCodec) sendStateLocked(direction byte, epoch uint32, state *wireSendState) (*wireSendState, bool) {
 	if direction != wireDirectionClient && direction != wireDirectionServer {
 		return nil, false
 	}
-	if state := c.senders[direction]; state != nil && state.epoch == epoch && state.sequence < wireRecordsPerKey {
+	if state == nil {
+		state = c.senders[direction]
+	}
+	if state != nil && state.aead != nil && state.epoch == epoch && state.sequence < wireRecordsPerKey {
 		return state, true
 	}
 	var senderID [wireSenderIDSize]byte
@@ -702,8 +717,11 @@ func (c *wireCodec) sendStateLocked(direction byte, epoch uint32) (*wireSendStat
 	if !ok {
 		return nil, false
 	}
-	state := &wireSendState{epoch: epoch, senderID: senderID, aead: aead}
-	c.senders[direction] = state
+	if state == nil {
+		state = new(wireSendState)
+		c.senders[direction] = state
+	}
+	*state = wireSendState{epoch: epoch, senderID: senderID, aead: aead}
 	return state, true
 }
 
@@ -977,6 +995,17 @@ func (c *wireCodec) packetSize(inner int) int {
 	return inner + wireEnvelopeOverhead
 }
 
+type wireReceiveRecord struct {
+	codec    *wireCodec
+	state    *wireReceiveState
+	sequence uint32
+	owner    *wireReceiveOwner
+}
+
+func (r wireReceiveRecord) accept() bool {
+	return r.codec == nil || r.codec.acceptRecordForOwner(r.state, r.sequence, r.owner)
+}
+
 type wireBatchConn struct {
 	inner          batchConn
 	codec          *wireCodec
@@ -984,6 +1013,9 @@ type wireBatchConn struct {
 	writeDirection byte
 	readScope      wireReceiveScope
 	receiveOwner   *wireReceiveOwner
+	dataPhase      bool // set after the handshake reader stops
+
+	serverSendState wireSendState // guarded by codec.mu
 }
 
 func newWireBatchConn(inner batchConn, codec *wireCodec, mode udptlsMode) batchConn {
@@ -1026,6 +1058,10 @@ func (c *wireBatchConn) Write(p []byte) (int, error) {
 }
 
 func (c *wireBatchConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) (int, error) {
+	return c.readBatch(ctx, bufs, sizes, nil)
+}
+
+func (c *wireBatchConn) readBatch(ctx context.Context, bufs [][]byte, sizes []int, records []wireReceiveRecord) (int, error) {
 	limit := min(len(bufs), len(sizes))
 	if limit == 0 {
 		return 0, nil
@@ -1051,7 +1087,7 @@ func (c *wireBatchConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []in
 			if size < 0 || size > len(scratch[i]) {
 				return visible, io.ErrUnexpectedEOF
 			}
-			plain, ok := c.codec.openInPlaceFromOwner(scratch[i][:size], c.readDirection, c.readScope, c.receiveOwner)
+			plain, ok := c.openReadRecord(scratch[i][:size], records, visible)
 			if !ok || len(plain) > len(bufs[visible]) {
 				continue
 			}
@@ -1072,9 +1108,13 @@ func (c *wireBatchConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []in
 }
 
 func (c *wireBatchConn) ReadBatchRetained(ctx context.Context, bufs [][]byte, sizes []int) (int, int64, error) {
+	return c.readBatchRetained(ctx, bufs, sizes, nil)
+}
+
+func (c *wireBatchConn) readBatchRetained(ctx context.Context, bufs [][]byte, sizes []int, records []wireReceiveRecord) (int, int64, error) {
 	retained, ok := c.inner.(retainedBatchConn)
 	if !ok {
-		n, err := c.ReadBatch(ctx, bufs, sizes)
+		n, err := c.readBatch(ctx, bufs, sizes, records)
 		return n, 0, err
 	}
 	if len(bufs) == 0 || len(sizes) == 0 {
@@ -1106,7 +1146,7 @@ func (c *wireBatchConn) ReadBatchRetained(ctx context.Context, bufs [][]byte, si
 			retained.ReleaseQueuedBytes(retainedBytes)
 			return 0, 0, io.ErrUnexpectedEOF
 		}
-		plain, valid := c.codec.openInPlaceFromOwner(scratch[0][:size], c.readDirection, c.readScope, c.receiveOwner)
+		plain, valid := c.openReadRecord(scratch[0][:size], records, 0)
 		if !valid || len(plain) > len(bufs[0]) {
 			retained.ReleaseQueuedBytes(retainedBytes)
 			if err != nil {
@@ -1118,6 +1158,41 @@ func (c *wireBatchConn) ReadBatchRetained(ctx context.Context, bufs [][]byte, si
 		sizes[0] = len(plain)
 		return 1, retainedBytes, nil
 	}
+}
+
+// openReadRecord delays data-plane state changes until the session authenticates
+// the record. Data can also arrive before the handshake has finished draining.
+func (c *wireBatchConn) openReadRecord(packet []byte, records []wireReceiveRecord, index int) ([]byte, bool) {
+	plain, state, sequence, ok := c.codec.openInPlaceAuthenticatedFrom(packet, c.readDirection, c.readScope)
+	if !ok {
+		return nil, false
+	}
+	record := wireReceiveRecord{codec: c.codec, state: state, sequence: sequence, owner: c.receiveOwner}
+	if c.receiveOwner != nil && (c.dataPhase || (len(plain) > 0 && plain[0] == udptlsDataPacketType)) {
+		if index >= len(records) {
+			return nil, false
+		}
+		// Reject known replays without advancing the window before session authentication.
+		c.codec.mu.Lock()
+		registered := c.codec.receivers[state.key]
+		canQueue := !c.receiveOwner.hasRetired(state.key) &&
+			(registered == nil || registered.replay.CanAccept(uint64(sequence)))
+		c.codec.mu.Unlock()
+		if !canQueue {
+			clear(plain)
+			return nil, false
+		}
+		records[index] = record
+		return plain, true
+	}
+	if !record.accept() {
+		clear(plain)
+		return nil, false
+	}
+	if index < len(records) {
+		records[index] = wireReceiveRecord{}
+	}
+	return plain, true
 }
 
 func (c *wireBatchConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int) (int, error) {
@@ -1136,8 +1211,12 @@ func (c *wireBatchConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []i
 	defer c.ReleaseQueuedBytes(scratchBytes)
 	packets := make([][]byte, len(bufs))
 	packetSizes := make([]int, len(bufs))
+	var sendState *wireSendState
+	if c.writeDirection == wireDirectionServer {
+		sendState = &c.serverSendState
+	}
 	for i := range bufs {
-		sealed, ok := c.codec.seal(bufs[i][:sizes[i]], c.writeDirection)
+		sealed, ok := c.codec.sealWithState(bufs[i][:sizes[i]], c.writeDirection, sendState)
 		if !ok {
 			return 0, errors.New("TalariaUDP wire nonce generation failed")
 		}

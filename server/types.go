@@ -67,6 +67,11 @@ type ResourceLimits struct {
 type Config struct {
 	Protocol client.Protocol
 
+	// SkipCoreDumpSetup preserves the host's current core dump settings.
+	// By default the Linux server disables process core dumps at startup,
+	// and those restrictions persist after Close. Other platforms skip setup.
+	SkipCoreDumpSetup bool
+
 	Host string
 	Port int
 

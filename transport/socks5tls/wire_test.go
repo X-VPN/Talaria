@@ -29,11 +29,14 @@ func TestTalariaTCPWireFormatGolden(t *testing.T) {
 		t.Fatalf("wire key = %s", got)
 	}
 
-	nonce := make([]byte, wirePreambleNonceSize)
+	preamble := make([]byte, wirePreambleMinSize+2)
+	binary.LittleEndian.PutUint16(preamble, uint16(len(preamble)))
+	nonce := preamble[wirePreambleLengthSize:wirePreambleTagOffset]
 	for i := range nonce {
 		nonce[i] = byte(i)
 	}
-	if got := hex.EncodeToString(wirePreambleTag(key, nonce)); got != "1c942983b6e74d3cc8d142d3f2828c2c" {
+	copy(preamble[wirePreambleMinSize:], []byte{0xaa, 0xbb})
+	if got := hex.EncodeToString(wirePreambleTag(key, preamble)); got != "60916db09a85d852fd84dfd29e8f5957" {
 		t.Fatalf("preamble tag = %s", got)
 	}
 	if got := fmt.Sprintf("%016x", wirePreambleTimeMask(key, nonce[:wirePreambleRandomSize])); got != "60cbf0e8d7e9a9d1" {
@@ -79,18 +82,18 @@ func TestTalariaTCPWireUsesRandomPreambleAndTransformsEntireStream(t *testing.T)
 		if retainedKey {
 			t.Fatal("connection retained its wire key after initialization")
 		}
-		if len(raw.wire) != wirePreambleSize+len(payload) {
-			t.Fatalf("captured bytes = %d, want %d", len(raw.wire), wirePreambleSize+len(payload))
+		size := len(raw.wire) - len(payload)
+		if size < wirePreambleMinSize || size > wirePreambleMaxSize || int(binary.LittleEndian.Uint16(raw.wire)) != size {
+			t.Fatalf("invalid TalariaTCP preamble length for %d captured preamble bytes", size)
 		}
-		prefix := string(raw.wire[:wirePreambleSize])
-		if _, duplicate := seen[prefix]; duplicate {
-			t.Fatalf("reused TalariaTCP preamble: %x", raw.wire[:wirePreambleSize])
+		nonce := raw.wire[wirePreambleLengthSize:wirePreambleTagOffset]
+		if _, duplicate := seen[string(nonce)]; duplicate {
+			t.Fatalf("reused TalariaTCP preamble nonce: %x", nonce)
 		}
-		seen[prefix] = struct{}{}
-		if hasTLSRecordHeader(raw.wire[wirePreambleSize:]) {
+		seen[string(nonce)] = struct{}{}
+		if hasTLSRecordHeader(raw.wire[size:]) {
 			t.Fatal("TLS record header remained visible after TalariaTCP preamble")
 		}
-		nonce := raw.wire[:wirePreambleNonceSize]
 		sentAt := decodeWirePreambleTime(key, nonce)
 		if age := time.Since(sentAt); age < 0 || age > 2*time.Second {
 			t.Fatalf("decoded preamble time age = %s", age)
@@ -98,7 +101,7 @@ func TestTalariaTCPWireUsesRandomPreambleAndTransformsEntireStream(t *testing.T)
 		if binary.BigEndian.Uint64(nonce[wirePreambleRandomSize:]) == uint64(sentAt.Unix()) {
 			t.Fatal("TalariaTCP preamble exposed its timestamp")
 		}
-		boundaryWire := raw.wire[wirePreambleSize+oldObfuscationBoundary:]
+		boundaryWire := raw.wire[size+oldObfuscationBoundary:]
 		if bytes.Equal(boundaryWire[:32], payload[oldObfuscationBoundary:oldObfuscationBoundary+32]) {
 			t.Fatal("TalariaTCP stopped transforming at the old 256 KiB boundary")
 		}
@@ -156,7 +159,9 @@ func TestTalariaTCPWireRejectsUnauthenticatedProbeWithoutResponse(t *testing.T) 
 		_, err := server.Read(make([]byte, 1))
 		readResult <- err
 	}()
-	if _, err := clientRaw.Write(make([]byte, wirePreambleSize)); err != nil {
+	preamble := make([]byte, wirePreambleMinSize)
+	binary.LittleEndian.PutUint16(preamble, uint16(len(preamble)))
+	if _, err := clientRaw.Write(preamble); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-readResult; !errors.Is(err, errInvalidWirePreamble) {
@@ -201,6 +206,65 @@ func TestTalariaTCPWireRejectsReplayedPreamble(t *testing.T) {
 	}
 	if _, err := readCaptured(); !errors.Is(err, errInvalidWirePreamble) {
 		t.Fatalf("replayed preamble error = %v, want %v", err, errInvalidWirePreamble)
+	}
+}
+
+func TestTalariaTCPWirePreambleLengthAndPadding(t *testing.T) {
+	key := testWireKey(t)
+	now := time.Now()
+	longest := testTalariaTCPPreamble(key, now, 1, wirePreambleMaxSize)
+	altered := bytes.Clone(longest)
+	altered[len(altered)-1] ^= 1
+	for _, tt := range []struct {
+		name  string
+		frame []byte
+		want  error
+	}{
+		{"minimum", testTalariaTCPPreamble(key, now, 1, wirePreambleMinSize), nil},
+		{"maximum", longest, nil},
+		{"truncated length", []byte{0x01}, io.ErrUnexpectedEOF},
+		{"length below minimum", []byte{0x29, 0x00}, errInvalidWirePreamble},
+		{"length above maximum", []byte{0x2a, 0x02}, errInvalidWirePreamble},
+		{"truncated padding", longest[:len(longest)-1], io.ErrUnexpectedEOF},
+		{"altered padding", altered, errInvalidWirePreamble},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := wrapServerWire(newWireReadConn(tt.frame), key, newWireReplayCache(1, 1), "source-a", func() time.Time { return now })
+			if err := server.initializeServer(); !errors.Is(err, tt.want) {
+				t.Fatalf("preamble error = %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestTalariaTCPWirePreambleFirstByteDistribution(t *testing.T) {
+	key := testWireKey(t)
+	var counts [256]int
+	for padding := range 512 {
+		raw := newWireWriteCaptureConn()
+		client := wrapClientWire(raw, key)
+		err := client.initializeClient(func(n int) int {
+			if n != 512 {
+				t.Fatalf("padding draw bound = %d, want 512", n)
+			}
+			return padding
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := wirePreambleMinSize + padding
+		if len(raw.wire) != want {
+			t.Fatalf("padding %d: wrote %d preamble bytes, want %d", padding, len(raw.wire), want)
+		}
+		if got := int(binary.LittleEndian.Uint16(raw.wire)); got != want {
+			t.Fatalf("padding %d: encoded length = %d, want %d", padding, got, want)
+		}
+		counts[raw.wire[0]]++
+	}
+	for first, count := range counts {
+		if count != 2 {
+			t.Fatalf("first byte %#02x occurs at %d preamble lengths, want 2", first, count)
+		}
 	}
 }
 
@@ -266,7 +330,7 @@ func TestTalariaTCPWireReplayRotationPreservesUnrelatedSourceCapacity(t *testing
 	now := time.Unix(1_800_000_000, 0)
 	cache := newWireReplayCache(4, 2)
 	acceptPreamble := func(source string, marker uint64) []byte {
-		preamble := testTalariaTCPPreamble(key, now, marker)
+		preamble := testTalariaTCPPreamble(key, now, marker, wirePreambleMinSize)
 		server := wrapServerWire(
 			newWireReadConn(preamble),
 			key,
@@ -277,7 +341,7 @@ func TestTalariaTCPWireReplayRotationPreservesUnrelatedSourceCapacity(t *testing
 		if err := server.initializeServer(); err != nil {
 			t.Fatalf("source %s preamble error = %v", source, err)
 		}
-		return preamble[:wirePreambleNonceSize]
+		return preamble[wirePreambleLengthSize:wirePreambleTagOffset]
 	}
 	marker := uint64(1)
 	var healthy []byte
@@ -428,12 +492,13 @@ func wireReplayKey(nonce []byte) [wirePreambleNonceSize]byte {
 	return key
 }
 
-func testTalariaTCPPreamble(key *wireKey, sentAt time.Time, marker uint64) []byte {
-	preamble := make([]byte, wirePreambleSize)
-	binary.BigEndian.PutUint64(preamble, marker)
-	nonce := preamble[:wirePreambleNonceSize]
+func testTalariaTCPPreamble(key *wireKey, sentAt time.Time, marker uint64, size int) []byte {
+	preamble := make([]byte, size)
+	binary.LittleEndian.PutUint16(preamble, uint16(size))
+	nonce := preamble[wirePreambleLengthSize:wirePreambleTagOffset]
+	binary.BigEndian.PutUint64(nonce, marker)
 	encodeWirePreambleTime(key, nonce, sentAt)
-	copy(preamble[wirePreambleNonceSize:], wirePreambleTag(key, nonce))
+	copy(preamble[wirePreambleTagOffset:wirePreambleMinSize], wirePreambleTag(key, preamble))
 	return preamble
 }
 
@@ -541,7 +606,7 @@ func TestTalariaTCPWireRejectsInvalidReadProgress(t *testing.T) {
 }
 
 func TestTalariaTCPWireRejectsInvalidPreambleReadProgress(t *testing.T) {
-	for _, n := range []int{-1, wirePreambleSize + 1} {
+	for _, n := range []int{-1, wirePreambleMaxSize + 1} {
 		conn := &obfuscatedConn{
 			Conn:  &invalidReadProgressConn{n: n},
 			role:  wireRoleServer,
@@ -777,7 +842,7 @@ func (c *wireRecordingConn) prefix() []byte {
 		c.mu.Lock()
 		prefix := append([]byte(nil), c.wire...)
 		c.mu.Unlock()
-		if len(prefix) >= wirePreambleSize || time.Now().After(deadline) {
+		if len(prefix) >= wirePreambleMinSize || time.Now().After(deadline) {
 			return prefix
 		}
 		time.Sleep(time.Millisecond)
