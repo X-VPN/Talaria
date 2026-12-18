@@ -105,8 +105,8 @@ type Config struct {
 	LookupNetIP    LookupNetIPFunc
 	Transport      coretransport.Server
 	PacketCodec    dataplane.Codec
-	// TalariaTCPAdmissionLimits bounds TalariaTCP connections and pending TLS
-	// handshakes.
+	// TalariaTCPAdmissionLimits bounds open connections, pending Wire preambles
+	// and pending TLS negotiations independently.
 	// It applies when Talaria creates the built-in TalariaTCP transport.
 	TalariaTCPAdmissionLimits TalariaTCPAdmissionLimits
 	// TalariaUDPAdmissionLimits bounds unauthenticated TalariaUDP sessions, TLS

@@ -46,32 +46,28 @@ const (
 	defaultFlowReclaimQueue      = 256
 )
 
-var defaultServerHandshakeWorkerSlots = make(chan struct{}, defaultMaxPendingHandshakes)
+var errHandshakeCapacity = errors.New("SOCKS5 TLS handshake capacity reached")
 
 type Server struct {
-	listener                     net.Listener
-	tlsConfig                    *tls.Config
-	wireKey                      *wireKey
-	wireKeyMu                    sync.RWMutex
-	wireReplay                   *wireReplayCache
-	handshakeTimeout             time.Duration
-	now                          func() time.Time
-	registry                     *coretransport.SessionRegistry
-	admission                    *admissionLimiter
-	handshakeWorkers             chan struct{}
-	handshakeWorkerMu            sync.Mutex
-	handshakeWorkersBySource     map[string]int
-	maxHandshakeWorkersPerSource int
-	cleanupMu                    sync.Mutex
-	cleanupSlots                 chan struct{}
-	cleanupByClient              map[uint64]struct{}
-	reclaimMu                    sync.Mutex
-	reclaimQueue                 chan flowReclaimTask
-	reclaimSlots                 chan struct{}
-	reclaimStop                  chan struct{}
-	reclaimStart                 sync.Once
-	reclaimWG                    sync.WaitGroup
-	reclaimStopped               bool
+	listener         net.Listener
+	tlsConfig        *tls.Config
+	wireKey          *wireKey
+	wireKeyMu        sync.RWMutex
+	wireReplay       *wireReplayCache
+	handshakeTimeout time.Duration
+	now              func() time.Time
+	registry         *coretransport.SessionRegistry
+	admission        *admissionLimiter
+	cleanupMu        sync.Mutex
+	cleanupSlots     chan struct{}
+	cleanupByClient  map[uint64]struct{}
+	reclaimMu        sync.Mutex
+	reclaimQueue     chan flowReclaimTask
+	reclaimSlots     chan struct{}
+	reclaimStop      chan struct{}
+	reclaimStart     sync.Once
+	reclaimWG        sync.WaitGroup
+	reclaimStopped   bool
 
 	serveMu       sync.Mutex
 	streamHandler coretransport.StreamHandler
@@ -155,6 +151,10 @@ func NewServer(cfg ServerConfig) (server *Server, err error) {
 			return nil, fmt.Errorf("listen SOCKS5 TLS: %w", err)
 		}
 	}
+	if err := configureDeferAccept(listener); err != nil {
+		_ = extension.Do("SOCKS5 TLS listener close", listener.Close)
+		return nil, fmt.Errorf("configure TCP_DEFER_ACCEPT: %w", err)
+	}
 	handshakeTimeout := cfg.HandshakeTimeout
 	if handshakeTimeout <= 0 {
 		handshakeTimeout = defaultHandshakeTimeout
@@ -174,26 +174,23 @@ func NewServer(cfg ServerConfig) (server *Server, err error) {
 		return nil, nil
 	}
 	return &Server{
-		listener:                     listener,
-		tlsConfig:                    tlsConfig,
-		wireKey:                      wireKey,
-		wireReplay:                   wireReplay,
-		handshakeTimeout:             handshakeTimeout,
-		now:                          now,
-		registry:                     coretransport.NewSessionRegistry(),
-		admission:                    newAdmissionLimiter(admissionLimits),
-		handshakeWorkers:             make(chan struct{}, admissionLimits.MaxPendingHandshakes),
-		handshakeWorkersBySource:     make(map[string]int),
-		maxHandshakeWorkersPerSource: admissionLimits.MaxPendingPerSourceIP,
-		cleanupSlots:                 make(chan struct{}, defaultSessionCleanupWorkers),
-		cleanupByClient:              make(map[uint64]struct{}),
-		reclaimQueue:                 make(chan flowReclaimTask, admissionLimits.MaxConnections),
-		reclaimSlots:                 make(chan struct{}, admissionLimits.MaxConnections),
-		reclaimStop:                  make(chan struct{}),
-		conns:                        make(map[net.Conn]struct{}),
-		flows:                        make(map[coretransport.SessionRef]map[*streamFlow]struct{}),
-		expiry:                       make(map[coretransport.SessionRef]*time.Timer),
-		closed:                       make(chan struct{}),
+		listener:         listener,
+		tlsConfig:        tlsConfig,
+		wireKey:          wireKey,
+		wireReplay:       wireReplay,
+		handshakeTimeout: handshakeTimeout,
+		now:              now,
+		registry:         coretransport.NewSessionRegistry(),
+		admission:        newAdmissionLimiter(admissionLimits),
+		cleanupSlots:     make(chan struct{}, defaultSessionCleanupWorkers),
+		cleanupByClient:  make(map[uint64]struct{}),
+		reclaimQueue:     make(chan flowReclaimTask, admissionLimits.MaxConnections),
+		reclaimSlots:     make(chan struct{}, admissionLimits.MaxConnections),
+		reclaimStop:      make(chan struct{}),
+		conns:            make(map[net.Conn]struct{}),
+		flows:            make(map[coretransport.SessionRef]map[*streamFlow]struct{}),
+		expiry:           make(map[coretransport.SessionRef]*time.Timer),
+		closed:           make(chan struct{}),
 	}, nil
 }
 
@@ -561,11 +558,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransp
 	if err := raw.SetDeadline(preambleDeadline); err != nil {
 		return fmt.Errorf("set wire preamble deadline: %w", err)
 	}
-	source := ""
-	if lease != nil {
-		source = lease.source
-	}
-	conn, err := s.handshakeConn(ctx, raw, source, preambleDeadline, deadline)
+	conn, err := s.handshakeConn(ctx, raw, lease, preambleDeadline, deadline)
 	if err != nil {
 		return err
 	}
@@ -603,17 +596,12 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, control coretransp
 	}
 }
 
-func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string, preambleDeadline, deadline time.Time) (*tls.Conn, error) {
+func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, lease *admissionLease, preambleDeadline, deadline time.Time) (*tls.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	slots := s.handshakeWorkers
-	if slots == nil {
-		slots = defaultServerHandshakeWorkerSlots
-	}
-	if !s.acquireHandshakeWorker(slots, source) {
-		_ = raw.Close()
-		return nil, errors.New("SOCKS5 TLS handshake worker capacity reached")
+	if !lease.startWorker() {
+		return nil, net.ErrClosed
 	}
 	type result struct {
 		conn *tls.Conn
@@ -623,12 +611,19 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 	resultCh := make(chan result)
 	abandoned := make(chan struct{})
 	go func() {
-		defer s.releaseHandshakeWorker(slots, source)
+		defer lease.finishWorker()
 		s.wireKeyMu.RLock()
-		wireConn := wrapServerWire(raw, s.wireKey, s.wireReplay, source, s.now)
+		wireConn := wrapServerWire(raw, s.wireKey, s.wireReplay, lease.source, s.now)
 		s.wireKeyMu.RUnlock()
 		defer wireConn.clearKey()
 		err := extension.Do("SOCKS5 TLS wire preamble", wireConn.initializeServer)
+		if err == nil && !lease.beginHandshake() {
+			select {
+			case resultCh <- result{err: errHandshakeCapacity}:
+			case <-abandoned:
+			}
+			return
+		}
 		select {
 		case preambleResult <- err:
 		case <-abandoned:
@@ -660,6 +655,9 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 	timeoutErr := context.DeadlineExceeded
 	for {
 		select {
+		case <-lease.evicted:
+			_ = raw.Close()
+			return nil, net.ErrClosed
 		case <-ctx.Done():
 			_ = raw.Close()
 			return nil, ctx.Err()
@@ -683,38 +681,6 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, source string,
 			return result.conn, result.err
 		}
 	}
-}
-
-func (s *Server) acquireHandshakeWorker(slots chan struct{}, source string) bool {
-	s.handshakeWorkerMu.Lock()
-	defer s.handshakeWorkerMu.Unlock()
-	if source != "" && s.maxHandshakeWorkersPerSource > 0 &&
-		s.handshakeWorkersBySource[source] >= s.maxHandshakeWorkersPerSource {
-		return false
-	}
-	select {
-	case slots <- struct{}{}:
-		if source != "" {
-			if s.handshakeWorkersBySource == nil {
-				s.handshakeWorkersBySource = make(map[string]int)
-			}
-			s.handshakeWorkersBySource[source]++
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *Server) releaseHandshakeWorker(slots chan struct{}, source string) {
-	s.handshakeWorkerMu.Lock()
-	<-slots
-	if count := s.handshakeWorkersBySource[source]; count <= 1 {
-		delete(s.handshakeWorkersBySource, source)
-	} else {
-		s.handshakeWorkersBySource[source] = count - 1
-	}
-	s.handshakeWorkerMu.Unlock()
 }
 
 func (s *Server) handleConnect(ctx context.Context, writer io.Writer, request *gosocks5.Request) (err error) {

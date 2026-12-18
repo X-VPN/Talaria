@@ -61,9 +61,15 @@ type ServerConfig struct {
 type AdmissionLimits struct {
 	MaxConnections            int
 	MaxConnectionsPerSourceIP int
-	MaxPendingHandshakes      int
-	MaxPendingPerSourceIP     int
-	IPv6SourcePrefixBits      int
+	// A full preamble pool evicts its oldest unverified connection.
+	// At the per-source limit, eviction is restricted to that source.
+	// When both fields are zero, tighter handshake limits also apply here.
+	MaxPendingPreambles            int
+	MaxPendingPreamblesPerSourceIP int
+	// Handshake slots cover TLS and subsequent control or SOCKS5 negotiation.
+	MaxPendingHandshakes  int
+	MaxPendingPerSourceIP int
+	IPv6SourcePrefixBits  int
 }
 
 func validateNegotiatedProtocol(negotiated string) error {

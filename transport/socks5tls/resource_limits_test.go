@@ -168,12 +168,13 @@ func TestAdmissionLimiterAggregatesIPv6SourcesByPrefix(t *testing.T) {
 func TestNormalizeAdmissionLimitsKeepsCapacityForOtherSources(t *testing.T) {
 	limits, err := normalizeAdmissionLimits(AdmissionLimits{
 		MaxConnections:       8,
+		MaxPendingPreambles:  6,
 		MaxPendingHandshakes: 8,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if limits.MaxConnectionsPerSourceIP != 4 || limits.MaxPendingPerSourceIP != 4 {
+	if limits.MaxConnectionsPerSourceIP != 4 || limits.MaxPendingPreamblesPerSourceIP != 3 || limits.MaxPendingPerSourceIP != 4 {
 		t.Fatalf("scaled limits = %+v", limits)
 	}
 	if _, err := normalizeAdmissionLimits(AdmissionLimits{
@@ -181,5 +182,94 @@ func TestNormalizeAdmissionLimitsKeepsCapacityForOtherSources(t *testing.T) {
 		MaxConnectionsPerSourceIP: 8,
 	}); err == nil {
 		t.Fatal("source connection limit equal to global limit was accepted")
+	}
+	if _, err := normalizeAdmissionLimits(AdmissionLimits{
+		MaxPendingPreambles:            6,
+		MaxPendingPreamblesPerSourceIP: 6,
+	}); err == nil {
+		t.Fatal("source preamble limit equal to global limit was accepted")
+	}
+}
+
+func TestAdmissionPreservesStricterLegacyLimits(t *testing.T) {
+	limits, err := normalizeAdmissionLimits(AdmissionLimits{MaxPendingHandshakes: 8, MaxPendingPerSourceIP: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits.MaxPendingPreambles != 8 || limits.MaxPendingPreamblesPerSourceIP != 1 {
+		t.Fatalf("legacy limits widened for preambles: %+v", limits)
+	}
+}
+
+func TestAdmissionPoolsHaveIndependentLimits(t *testing.T) {
+	limits, err := normalizeAdmissionLimits(AdmissionLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits.MaxPendingPreambles != 512 || limits.MaxPendingHandshakes != 512 ||
+		limits.MaxPendingPreamblesPerSourceIP != 32 || limits.MaxPendingPerSourceIP != 32 {
+		t.Fatalf("default limits = %+v", limits)
+	}
+	limits.MaxPendingPreambles, limits.MaxPendingPreamblesPerSourceIP = 2, 1
+	limits.MaxPendingHandshakes, limits.MaxPendingPerSourceIP = 3, 2
+	limiter := newAdmissionLimiter(limits)
+	a := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1)}
+	b := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2)}
+	c := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 3)}
+	acquire := func(addr net.Addr) *admissionLease {
+		t.Helper()
+		lease, ok := limiter.acquire(addr)
+		if !ok {
+			t.Fatalf("unexpected preamble rejection for %s", addr)
+		}
+		return lease
+	}
+	first := acquire(a)
+	second := acquire(b)
+	if !first.beginHandshake() || !second.beginHandshake() {
+		t.Fatal("full preamble pool blocked promotion")
+	}
+	third := acquire(a)
+	if !third.beginHandshake() || third.beginHandshake() {
+		t.Fatal("expected exactly one slot transfer")
+	}
+	fourth := acquire(c)
+	if fourth.beginHandshake() {
+		t.Fatal("global handshake limit exceeded")
+	}
+	fourth.release()
+	first.releasePending()
+	if got := limiter.total; got != (admissionUsage{connections: 3, handshakes: 2}) {
+		t.Fatalf("usage after negotiation = %+v", got)
+	}
+	for _, lease := range []*admissionLease{first, second, third} {
+		lease.release()
+	}
+	if limiter.total != (admissionUsage{}) || len(limiter.bySource) != 0 {
+		t.Fatal("admission usage leaked after close")
+	}
+}
+
+func TestAdmissionRetainsSlotUntilWorkerExits(t *testing.T) {
+	for _, handshake := range []bool{false, true} {
+		lease := testAdmissionLease(t)
+		if !lease.startWorker() {
+			t.Fatal("cannot start worker")
+		}
+		want := admissionUsage{preambles: 1}
+		if handshake {
+			if !lease.beginHandshake() {
+				t.Fatal("cannot enter handshake")
+			}
+			want = admissionUsage{handshakes: 1}
+		}
+		lease.release()
+		if lease.beginHandshake() || lease.limiter.total != want || lease.limiter.bySource[lease.source] != want {
+			t.Fatalf("usage while worker is still running = %+v, want %+v", lease.limiter.total, want)
+		}
+		lease.finishWorker()
+		if lease.limiter.total != (admissionUsage{}) || len(lease.limiter.bySource) != 0 {
+			t.Fatal("admission usage leaked after worker exit")
+		}
 	}
 }

@@ -183,6 +183,32 @@ The built-in TalariaTCP client and server require matching secrets of at least
 addressed endpoint, especially when a wire secret is reused. The preamble is
 checked before TLS, and peers never fall back to an untransformed TLS stream.
 
+On Linux, the built-in server requests a two-second `TCP_DEFER_ACCEPT`
+delay on TCP listeners that support it. The kernel can pass a connection
+to the server as soon as any data arrives or when the delay expires.
+The server still enforces a separate deadline for the complete Wire preamble.
+
+The built-in server limits pending Wire preambles and TLS negotiations
+separately. Each stage defaults to 512 connections in total and 32 per source
+(IPv4 address or IPv6 /64 by default). Both stages count toward the overall
+connection limit.
+
+When the preamble pool is full, a new arrival replaces the oldest connection
+still awaiting Wire verification. If the source has reached its preamble
+limit, only its own oldest preamble is eligible. The server reuses the
+preamble slot immediately while the old connection closes. An evicted
+reader still counts toward the overall and per-source connection limits
+until it exits.
+
+After Wire verification, the server immediately closes the new connection
+if either the global or per-source handshake limit is full. It never queues
+connections for a handshake slot or evicts an existing handshake.
+
+In `ServerConfig.TalariaTCPAdmissionLimits`,
+set `MaxPendingPreambles` and `MaxPendingPreamblesPerSourceIP` to tune the
+first stage. When both are zero, any stricter limits configured through
+`MaxPendingHandshakes` and `MaxPendingPerSourceIP` also apply to preambles.
+
 #### Wire compatibility policy
 
 TalariaUDP and TalariaTCP each accept one wire profile and use stable,
