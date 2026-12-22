@@ -16,6 +16,7 @@ import (
 	"github.com/X-VPN/Talaria/client"
 	"github.com/X-VPN/Talaria/client/dataplane"
 	"github.com/X-VPN/Talaria/internal/extension"
+	"github.com/X-VPN/Talaria/internal/secretmem"
 	"github.com/X-VPN/Talaria/protocol/udptls"
 	"github.com/X-VPN/Talaria/protocol/vpnpacket"
 	coretransport "github.com/X-VPN/Talaria/transport"
@@ -65,7 +66,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if extension.IsNil(cfg.Auth) {
 		return nil, errors.New("Talaria server: missing auth provider")
 	}
-	cfg.Auth, err = normalizeBoundedAuthProvider(cfg.Auth)
+	secretmem.Do(!cfg.DisableRuntimeSecret, func() {
+		cfg.Auth, err = normalizeBoundedAuthProvider(cfg.Auth)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +85,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s := &Server{
 		protocol:            cfg.Protocol,
+		useRuntimeSecret:    !cfg.DisableRuntimeSecret,
 		codec:               cfg.PacketCodec,
 		auth:                cfg.Auth,
 		handler:             cfg.PacketHandler,
@@ -320,31 +324,43 @@ func (s *Server) Port() uint16 {
 	return uint16(addrPortString(s.Addr()))
 }
 
+// Keep the original PEM and Wire secrets out of long-lived serving goroutines.
+func (cfg *Config) serveOptions() ServeOptions {
+	return ServeOptions{
+		Protocol:       cfg.Protocol,
+		ReadBufferSize: cfg.ReadBufferSize,
+		AuthTimeout:    cfg.AuthTimeout,
+		IdleTimeout:    cfg.SessionIdleTimeout,
+	}
+}
+
 func (s *Server) startTalariaUDP(ctx context.Context, cfg Config) error {
 	listenAddr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	maxPacket := dataplane.ConnReadBufferSize(dataplane.MaxMTU)
-	if cfg.ReadBufferSize > maxPacket {
-		cfg.ReadBufferSize = maxPacket
-	}
+	wireSecret := []byte(cfg.TalariaUDPWireSecret)
+	defer clear(wireSecret)
 	listener, err := udptls.NewListener(udptls.NewListenerReq{
-		ListenAddr:      listenAddr,
-		CertPEM:         cfg.CertPEM,
-		KeyPEM:          cfg.KeyPEM,
-		MaxPacket:       maxPacket,
-		AdmissionLimits: cfg.TalariaUDPAdmissionLimits,
-		WireSecret:      []byte(cfg.TalariaUDPWireSecret),
-		WireIdentity:    cfg.TalariaUDPWireIdentity,
-		WireProfile:     udptls.WireProfileSecure,
+		DisableRuntimeSecret: cfg.DisableRuntimeSecret,
+		ListenAddr:           listenAddr,
+		CertPEM:              cfg.CertPEM,
+		KeyPEM:               cfg.KeyPEM,
+		MaxPacket:            maxPacket,
+		AdmissionLimits:      cfg.TalariaUDPAdmissionLimits,
+		WireSecret:           wireSecret,
+		WireIdentity:         cfg.TalariaUDPWireIdentity,
+		WireProfile:          udptls.WireProfileSecure,
 	})
 	if err != nil {
 		return err
 	}
 	s.talariaUDPListener = listener
 	s.addr = listener.Addr().String()
+	opt := cfg.serveOptions()
+	opt.ReadBufferSize = min(opt.ReadBufferSize, maxPacket)
 	s.runWG.Add(1)
 	go func() {
 		defer s.runWG.Done()
-		s.runTalariaUDPAcceptLoop(ctx, listener, cfg)
+		s.runTalariaUDPAcceptLoop(ctx, listener, opt)
 	}()
 	return nil
 }
@@ -353,7 +369,7 @@ type talariaUDPAcceptor interface {
 	Accept(context.Context) (net.Conn, error)
 }
 
-func (s *Server) runTalariaUDPAcceptLoop(ctx context.Context, listener talariaUDPAcceptor, cfg Config) {
+func (s *Server) runTalariaUDPAcceptLoop(ctx context.Context, listener talariaUDPAcceptor, opt ServeOptions) {
 	for {
 		var conn net.Conn
 		acceptErr := extension.Do("TalariaUDP listener accept", func() error {
@@ -379,12 +395,7 @@ func (s *Server) runTalariaUDPAcceptLoop(ctx context.Context, listener talariaUD
 		s.runWG.Add(1)
 		go func(conn net.Conn) {
 			defer s.runWG.Done()
-			err := s.ServePacketConn(ctx, conn, ServeOptions{
-				Protocol:       cfg.Protocol,
-				ReadBufferSize: cfg.ReadBufferSize,
-				AuthTimeout:    cfg.AuthTimeout,
-				IdleTimeout:    cfg.SessionIdleTimeout,
-			})
+			err := s.ServePacketConn(ctx, conn, opt)
 			s.logError("TalariaUDP serve packet conn", err)
 		}(conn)
 	}
@@ -396,18 +407,24 @@ func (s *Server) startTalariaTCP(ctx context.Context, cfg Config) error {
 		var err error
 		tlsConfig := &tls.Config{}
 		if cfg.CertPEM != "" || cfg.KeyPEM != "" {
-			certificate, err := tls.X509KeyPair([]byte(cfg.CertPEM), []byte(cfg.KeyPEM))
+			var certificate tls.Certificate
+			secretmem.Do(s.useRuntimeSecret, func() {
+				certificate, err = tls.X509KeyPair([]byte(cfg.CertPEM), []byte(cfg.KeyPEM))
+			})
 			if err != nil {
 				return fmt.Errorf("load TalariaTCP certificate: %w", err)
 			}
 			tlsConfig.Certificates = []tls.Certificate{certificate}
 		}
+		wireSecret := []byte(cfg.TalariaTCPWireSecret)
+		defer clear(wireSecret)
 		streamServer, err = socks5tls.NewServer(socks5tls.ServerConfig{
-			Listen:          net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
-			AdmissionLimits: cfg.TalariaTCPAdmissionLimits,
-			TLSConfig:       tlsConfig,
-			WireIdentity:    cfg.TalariaTCPWireIdentity,
-			WireSecret:      []byte(cfg.TalariaTCPWireSecret),
+			DisableRuntimeSecret: cfg.DisableRuntimeSecret,
+			Listen:               net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
+			AdmissionLimits:      cfg.TalariaTCPAdmissionLimits,
+			TLSConfig:            tlsConfig,
+			WireIdentity:         cfg.TalariaTCPWireIdentity,
+			WireSecret:           wireSecret,
 		})
 		if err != nil {
 			return err
@@ -435,20 +452,15 @@ func (s *Server) startTalariaTCP(ctx context.Context, cfg Config) error {
 		return err
 	}
 	s.addr = transportAddress
-	sessions := &streamControlSessions{server: s, transport: stagedTransport}
+	opt := cfg.serveOptions()
+	opt.Sessions = &streamControlSessions{server: s, transport: stagedTransport}
 	s.runWG.Add(1)
 	go func() {
 		defer s.runWG.Done()
 		err := extension.Do("TalariaTCP transport serve", func() error {
 			return streamServer.Serve(ctx,
 				coretransport.ControlHandlerFunc(func(controlCtx context.Context, conn net.Conn) error {
-					return s.ServeControlConn(controlCtx, conn, ServeOptions{
-						Protocol:       cfg.Protocol,
-						ReadBufferSize: cfg.ReadBufferSize,
-						AuthTimeout:    cfg.AuthTimeout,
-						IdleTimeout:    cfg.SessionIdleTimeout,
-						Sessions:       sessions,
-					})
+					return s.ServeControlConn(controlCtx, conn, opt)
 				}),
 				coretransport.StreamHandlerFunc(s.openStream),
 			)

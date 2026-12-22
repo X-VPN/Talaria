@@ -32,6 +32,7 @@ import (
 
 	"github.com/X-VPN/Talaria/internal/controlframe"
 	"github.com/X-VPN/Talaria/internal/extension"
+	"github.com/X-VPN/Talaria/internal/secretmem"
 	coretransport "github.com/X-VPN/Talaria/transport"
 	gosocks5 "github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/statute"
@@ -51,6 +52,7 @@ var errHandshakeCapacity = errors.New("SOCKS5 TLS handshake capacity reached")
 type Server struct {
 	listener         net.Listener
 	tlsConfig        *tls.Config
+	useRuntimeSecret bool
 	wireKey          *wireKey
 	wireKeyMu        sync.RWMutex
 	wireReplay       *wireReplayCache
@@ -111,7 +113,11 @@ type flowReclaimTask struct {
 
 func NewServer(cfg ServerConfig) (server *Server, err error) {
 	defer extension.Recover("SOCKS5 TLS server configuration extension", &err)
-	tlsConfig, err := normalizeServerTLSConfig(cfg.TLSConfig)
+	useRuntimeSecret := !cfg.DisableRuntimeSecret
+	var tlsConfig *tls.Config
+	secretmem.Do(useRuntimeSecret, func() {
+		tlsConfig, err = normalizeServerTLSConfig(cfg.TLSConfig)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -121,13 +127,16 @@ func NewServer(cfg ServerConfig) (server *Server, err error) {
 	if cfg.CachePureTLSConfig || len(cfg.TLSConfigCacheScope) != 0 || cfg.AllowTLSConfigFallback {
 		return nil, errors.New("SOCKS5 TLS dynamic config options are not supported")
 	}
-	wireKey, err := newWireKey(cfg.WireSecret, cfg.WireIdentity)
+	var key *wireKey
+	secretmem.Do(useRuntimeSecret, func() {
+		key, err = newWireKey(cfg.WireSecret, cfg.WireIdentity)
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		if server == nil && wireKey != nil {
-			clear(wireKey[:])
+		if server == nil && key != nil {
+			clear(key[:])
 		}
 	}()
 	tlsConfig.NextProtos = nil
@@ -176,7 +185,8 @@ func NewServer(cfg ServerConfig) (server *Server, err error) {
 	return &Server{
 		listener:         listener,
 		tlsConfig:        tlsConfig,
-		wireKey:          wireKey,
+		useRuntimeSecret: useRuntimeSecret,
+		wireKey:          key,
 		wireReplay:       wireReplay,
 		handshakeTimeout: handshakeTimeout,
 		now:              now,
@@ -610,7 +620,7 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, lease *admissi
 	preambleResult := make(chan error)
 	resultCh := make(chan result)
 	abandoned := make(chan struct{})
-	go func() {
+	go secretmem.Do(s.useRuntimeSecret, func() {
 		defer lease.finishWorker()
 		s.wireKeyMu.RLock()
 		wireConn := wrapServerWire(raw, s.wireKey, s.wireReplay, lease.source, s.now)
@@ -648,7 +658,7 @@ func (s *Server) handshakeConn(ctx context.Context, raw net.Conn, lease *admissi
 		case <-abandoned:
 			_ = extension.Do("SOCKS5 TLS abandoned handshake close", conn.Close)
 		}
-	}()
+	})
 	defer close(abandoned)
 	timer := time.NewTimer(time.Until(preambleDeadline))
 	defer timer.Stop()
@@ -1137,19 +1147,27 @@ func (a sessionAuthenticator) Authenticate(reader io.Reader, writer io.Writer, _
 	if _, err := writeAllCount(writer, []byte{statute.VersionSocks5, statute.MethodUserPassAuth}); err != nil {
 		return nil, err
 	}
-	credentials, err := statute.ParseUserPassRequest(reader)
-	defer clear(credentials.User)
-	defer clear(credentials.Pass)
+	var session coretransport.SessionRef
+	var ok bool
+	var err error
+	secretmem.Do(a.server != nil && a.server.useRuntimeSecret, func() {
+		credentials, parseErr := statute.ParseUserPassRequest(reader)
+		defer clear(credentials.User)
+		defer clear(credentials.Pass)
+		if parseErr != nil {
+			err = parseErr
+			return
+		}
+		var token [coretransport.DataTokenSize]byte
+		defer clear(token[:])
+		clientID, valid := decodeCredentialsBytes(credentials.User, credentials.Pass, &token)
+		if valid && a.server != nil {
+			session, ok = a.server.registry.AuthenticateBytes(clientID, token[:], a.server.now())
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	var token [coretransport.DataTokenSize]byte
-	clientID, ok := decodeCredentialsBytes(credentials.User, credentials.Pass, &token)
-	defer clear(token[:])
-	if !ok || a.server == nil {
-		return nil, rejectCredentials(writer)
-	}
-	session, ok := a.server.registry.AuthenticateBytes(clientID, token[:], a.server.now())
 	if !ok {
 		return nil, rejectCredentials(writer)
 	}

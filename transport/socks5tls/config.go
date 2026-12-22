@@ -47,6 +47,8 @@ type ServerConfig struct {
 	CachePureTLSConfig     bool
 	TLSConfigCacheScope    []byte
 	AllowTLSConfigFallback bool
+	// DisableRuntimeSecret skips runtime/secret.Do on builds that support it.
+	DisableRuntimeSecret bool
 	// WireIdentity must uniquely identify this TalariaTCP endpoint and match the client.
 	WireIdentity     string
 	HandshakeTimeout time.Duration

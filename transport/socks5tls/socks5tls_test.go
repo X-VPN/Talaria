@@ -80,6 +80,11 @@ func TestServerTLSConfigDisablesAES128GCM(t *testing.T) {
 }
 
 func TestClientServerControlAndStreamLifecycle(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testClientServerLifecycle(t, false) })
+	t.Run("disableRuntimeSecret", func(t *testing.T) { testClientServerLifecycle(t, true) })
+}
+
+func testClientServerLifecycle(t *testing.T, disableRuntimeSecret bool) {
 	serverTLS, clientTLS := testTLSConfigs(t)
 	var negotiatedCipherSuite uint16
 	clientTLS.VerifyConnection = func(state tls.ConnectionState) error {
@@ -88,13 +93,17 @@ func TestClientServerControlAndStreamLifecycle(t *testing.T) {
 	}
 	listener := newPipeListener()
 	server, err := NewServer(ServerConfig{WireIdentity: "vpn.test", WireSecret: testTalariaTCPWireSecret,
-		Listener:  listener,
-		TLSConfig: serverTLS,
+		Listener:             listener,
+		TLSConfig:            serverTLS,
+		DisableRuntimeSecret: disableRuntimeSecret,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer server.Close()
+	if want := !disableRuntimeSecret; server.useRuntimeSecret != want {
+		t.Fatalf("useRuntimeSecret = %v, want %v", server.useRuntimeSecret, want)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -393,6 +393,29 @@ The caller remains responsible for secure credential validation, certificate
 and private-key storage, route and DNS policy, process isolation, firewalling,
 and operating-system hardening.
 
+### Cryptographic Key Material and Session Credentials in Memory
+
+Talaria explicitly clears cryptographic key material and session credentials
+under its control after use.
+
+#### Core Dumps
+
+- On Linux, the Talaria server disables process core dumps by default. Set
+  `ServerConfig.SkipCoreDumpSetup=true` to preserve the existing settings.
+
+#### Runtime-Assisted Memory Clearing
+
+- Talaria supports Go's `runtime/secret.Do` for selected server-side operations.
+  This feature is enabled by default on Linux amd64 and arm64 builds compiled
+  with `GOEXPERIMENT=runtimesecret`. It can be disabled by setting
+  `ServerConfig.DisableRuntimeSecret=true`.
+
+#### Experimental Feature Warning
+
+`runtime/secret` is an experimental Go feature. Users should evaluate its
+stability and compatibility before enabling it in production. Disabling this
+feature does not affect Talaria's existing explicit memory-clearing mechanisms.
+
 ## Platform Notes
 
 - Talaria does not create or configure operating-system TUN devices.

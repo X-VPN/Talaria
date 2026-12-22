@@ -72,6 +72,11 @@ type Config struct {
 	// and those restrictions persist after Close. Other platforms skip setup.
 	SkipCoreDumpSetup bool
 
+	// DisableRuntimeSecret opts this server out of runtime/secret.Do.
+	// It is enabled by default on Linux amd64 and arm64 builds compiled
+	// with GOEXPERIMENT=runtimesecret. Explicit clearing always runs.
+	DisableRuntimeSecret bool
+
 	Host string
 	Port int
 
@@ -132,6 +137,8 @@ type Server struct {
 	codec    dataplane.Codec
 	auth     AuthProvider
 	handler  PacketHandler
+
+	useRuntimeSecret bool
 
 	addr string
 
