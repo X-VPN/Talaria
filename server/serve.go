@@ -18,6 +18,7 @@ import (
 	"github.com/X-VPN/Talaria/client"
 	"github.com/X-VPN/Talaria/client/dataplane"
 	"github.com/X-VPN/Talaria/internal/extension"
+	"github.com/X-VPN/Talaria/internal/secretmem"
 	"github.com/X-VPN/Talaria/protocol/vpnpacket"
 )
 
@@ -137,7 +138,10 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.Conn, opt ServeOp
 		defer pendingAuthLease.release()
 	}
 	setTalariaUDPPreAuthMode(conn, true)
-	session, err := s.authenticatePacketConn(ctx, conn, opt)
+	var session SessionContext
+	secretmem.Do(s.useRuntimeSecret, func() {
+		session, err = s.authenticatePacketConn(ctx, conn, opt)
+	})
 	setTalariaUDPPreAuthMode(conn, false)
 	pendingAuthLease.release()
 	if err != nil {
@@ -252,7 +256,10 @@ func (s *Server) ServeControlConn(ctx context.Context, conn net.Conn, opt ServeO
 		}
 		defer pendingAuthLease.release()
 	}
-	session, err := s.authenticateControlConn(ctx, conn, opt)
+	var session SessionContext
+	secretmem.Do(s.useRuntimeSecret, func() {
+		session, err = s.authenticateControlConn(ctx, conn, opt)
+	})
 	pendingAuthLease.release()
 	if err != nil {
 		if shouldWriteAuthenticationError(err) {
@@ -284,12 +291,14 @@ func (s *Server) ServeControlConn(ctx context.Context, conn net.Conn, opt ServeO
 	if opt.Sessions != nil {
 		var revoke func()
 		if sessions, ok := opt.Sessions.(*streamControlSessions); ok {
-			commit, finalize, revoke, err = sessions.activateControlSession(
-				sessionCtx, conn, session, writeSessionPacket, func() {
-					cancelSession()
-					onRevoke()
-				}, nil,
-			)
+			secretmem.Do(s.useRuntimeSecret, func() {
+				commit, finalize, revoke, err = sessions.activateControlSession(
+					sessionCtx, conn, session, writeSessionPacket, func() {
+						cancelSession()
+						onRevoke()
+					}, nil,
+				)
+			})
 		} else {
 			commit, finalize, revoke, err = opt.Sessions.ActivateControlSession(sessionCtx, conn, session, writeSessionPacket, func() {
 				cancelSession()

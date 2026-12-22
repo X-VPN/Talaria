@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/X-VPN/Talaria/internal/secretmem"
 )
 
 type WireProfile uint8
@@ -57,6 +59,7 @@ const (
 
 type wireCodec struct {
 	root                   [sha256.Size]byte
+	useRuntimeSecret       bool
 	random                 io.Reader
 	now                    func() time.Time
 	mu                     sync.Mutex
@@ -371,7 +374,7 @@ func (c *wireCodec) openState(packet []byte, direction byte, scope wireReceiveSc
 		return nil, 0, 0, false
 	}
 	if newState {
-		aead, derived := deriveWireAEAD(c.root[:], direction, epoch, senderID)
+		aead, derived := c.deriveAEAD(direction, epoch, senderID)
 		if !derived {
 			c.mu.Unlock()
 			return nil, 0, 0, false
@@ -713,7 +716,7 @@ func (c *wireCodec) sendStateLocked(direction byte, epoch uint32, state *wireSen
 	if _, err := io.ReadFull(c.random, senderID[:]); err != nil {
 		return nil, false
 	}
-	aead, ok := deriveWireAEAD(c.root[:], direction, epoch, senderID)
+	aead, ok := c.deriveAEAD(direction, epoch, senderID)
 	if !ok {
 		return nil, false
 	}
@@ -733,7 +736,7 @@ func (c *wireCodec) receiveStateLocked(direction byte, epoch uint32, senderID [w
 	if state := c.receivers[key]; state != nil {
 		return state, true
 	}
-	aead, ok := deriveWireAEAD(c.root[:], direction, epoch, senderID)
+	aead, ok := c.deriveAEAD(direction, epoch, senderID)
 	if !ok {
 		return nil, false
 	}
@@ -887,6 +890,13 @@ func (c *wireCodec) limitReceiverStatesBySource(ipv6PrefixBits int) {
 		}
 	}
 	c.mu.Unlock()
+}
+
+func (c *wireCodec) deriveAEAD(direction byte, epoch uint32, senderID [wireSenderIDSize]byte) (aead cipher.AEAD, ok bool) {
+	secretmem.Do(c.useRuntimeSecret, func() {
+		aead, ok = deriveWireAEAD(c.root[:], direction, epoch, senderID)
+	})
+	return aead, ok
 }
 
 func deriveWireAEAD(root []byte, direction byte, epoch uint32, senderID [wireSenderIDSize]byte) (cipher.AEAD, bool) {

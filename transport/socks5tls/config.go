@@ -47,6 +47,8 @@ type ServerConfig struct {
 	CachePureTLSConfig     bool
 	TLSConfigCacheScope    []byte
 	AllowTLSConfigFallback bool
+	// DisableRuntimeSecret skips runtime/secret.Do on builds that support it.
+	DisableRuntimeSecret bool
 	// WireIdentity must uniquely identify this TalariaTCP endpoint and match the client.
 	WireIdentity     string
 	HandshakeTimeout time.Duration
@@ -61,9 +63,15 @@ type ServerConfig struct {
 type AdmissionLimits struct {
 	MaxConnections            int
 	MaxConnectionsPerSourceIP int
-	MaxPendingHandshakes      int
-	MaxPendingPerSourceIP     int
-	IPv6SourcePrefixBits      int
+	// A full preamble pool evicts its oldest unverified connection.
+	// At the per-source limit, eviction is restricted to that source.
+	// When both fields are zero, tighter handshake limits also apply here.
+	MaxPendingPreambles            int
+	MaxPendingPreamblesPerSourceIP int
+	// Handshake slots cover TLS and subsequent control or SOCKS5 negotiation.
+	MaxPendingHandshakes  int
+	MaxPendingPerSourceIP int
+	IPv6SourcePrefixBits  int
 }
 
 func validateNegotiatedProtocol(negotiated string) error {

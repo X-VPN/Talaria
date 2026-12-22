@@ -6,9 +6,13 @@ package udpsession
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/ipv4"
@@ -155,6 +159,42 @@ func TestCompactReadBatch(t *testing.T) {
 	}
 }
 
+func TestClientReadErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		batch := &scriptedClientBatchPacketConn{
+			readErrors: []error{
+				syscall.ECONNREFUSED, syscall.EAGAIN, syscall.EBADF,
+				syscall.ETIMEDOUT, errors.New("unknown"),
+			},
+			reads: [][][]byte{{{42}}},
+		}
+		client := &clientConn{
+			maxPacket:    1,
+			batchSize:    1,
+			batchEnabled: true,
+			batchV4:      batch,
+			readMsgs4:    make([]ipv4.Message, 1),
+			readVecs4:    make([][1][]byte, 1),
+		}
+		buf := make([]byte, 1)
+		start := time.Now()
+		if n, err := client.Read(buf); err != nil || n != 1 || buf[0] != 42 {
+			t.Fatalf("read after consecutive errors = %d, %v, %v", n, buf, err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("read errors delayed the next packet by %v", elapsed)
+		}
+
+		for _, want := range []error{net.ErrClosed, os.ErrDeadlineExceeded, context.Canceled, context.DeadlineExceeded} {
+			batch.readErrors = []error{&net.OpError{Op: "read", Err: want}}
+			batch.reads = [][][]byte{{{42}}}
+			if n, err := client.Read(buf); n != 0 || !errors.Is(err, want) {
+				t.Fatalf("read = %d, %v, want 0, %v", n, err, want)
+			}
+		}
+	})
+}
+
 func TestClientReadBatchSkipsEmptyBatch(t *testing.T) {
 	tests := []struct {
 		name string
@@ -235,8 +275,9 @@ func TestClientWriteBatchSkipsEmptyPackets(t *testing.T) {
 }
 
 type scriptedClientBatchPacketConn struct {
-	reads     [][][]byte
-	readCalls int
+	readErrors []error
+	reads      [][][]byte
+	readCalls  int
 }
 
 type blockingClientBatchPacketConn struct {
@@ -283,6 +324,11 @@ func (c *recordingClientBatchPacketConn) WriteBatch(msgs []ipv4.Message, _ int) 
 
 func (c *scriptedClientBatchPacketConn) ReadBatch(msgs []ipv4.Message, _ int) (int, error) {
 	c.readCalls++
+	if len(c.readErrors) > 0 {
+		err := c.readErrors[0]
+		c.readErrors = c.readErrors[1:]
+		return 0, err
+	}
 	if len(c.reads) == 0 {
 		return 0, net.ErrClosed
 	}

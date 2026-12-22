@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/X-VPN/Talaria/internal/extension"
+	"github.com/X-VPN/Talaria/internal/secretmem"
 	"github.com/X-VPN/Talaria/internal/udpsession"
 )
 
@@ -83,6 +84,8 @@ type udptlsConn struct {
 	inner          batchConn
 	budget         queuedByteBudget
 	activityMarker interface{ MarkActive() }
+
+	useRuntimeSecret bool
 
 	sendAEAD cipher.AEAD
 	recvAEAD cipher.AEAD
@@ -237,8 +240,11 @@ func newTalariaUDPConn(inner batchConn, material udptlsSessionMaterial, cipherSu
 	poolSize := c.resolvePipelineSize()
 	c.encPool = make(chan []byte, poolSize)
 	c.plainPool = make(chan []byte, poolSize)
-	if wire, ok := inner.(*wireBatchConn); ok && wire.receiveOwner != nil {
-		wire.dataPhase = true
+	if wire, ok := inner.(*wireBatchConn); ok && mode == udptlsModeServer {
+		c.useRuntimeSecret = wire.codec.useRuntimeSecret
+		if wire.receiveOwner != nil {
+			wire.dataPhase = true
+		}
 	}
 	return c, nil
 }
@@ -939,13 +945,8 @@ func (c *udptlsConn) recvAEADForEpoch(epoch uint32) (cipher.AEAD, func(), bool) 
 			return nil, nil, false
 		}
 		if c.recvNextAEAD == nil {
-			next, err := ratchetKey(c.spec.hashNew, c.recvKey, c.spec.keyLen)
+			next, aead, err := c.nextEpochKey(c.recvKey)
 			if err != nil {
-				return nil, nil, false
-			}
-			aead, err := c.spec.newAEAD(next)
-			if err != nil {
-				clear(next)
 				return nil, nil, false
 			}
 			c.recvNextKey = next
@@ -1387,6 +1388,21 @@ func (c *udptlsConn) encryptPacket(aead cipher.AEAD, encBufs [][]byte, encSizes 
 	encSizes[idx] = len(enc)
 }
 
+// Keep the key derivation and the cipher's internal key copies in the same scope.
+func (c *udptlsConn) nextEpochKey(current []byte) (next []byte, aead cipher.AEAD, err error) {
+	secretmem.Do(c.useRuntimeSecret, func() {
+		next, err = ratchetKey(c.spec.hashNew, current, c.spec.keyLen)
+		if err == nil {
+			aead, err = c.spec.newAEAD(next)
+		}
+	})
+	if err != nil {
+		clear(next)
+		return nil, nil, err
+	}
+	return next, aead, nil
+}
+
 // advanceSendEpochLocked ratchets the send key to the next epoch and restarts the
 // sequence. Callers hold writeMu.
 //
@@ -1396,13 +1412,8 @@ func (c *udptlsConn) advanceSendEpochLocked() error {
 	if c.sendEpoch == udptlsMaxEpoch {
 		return errTalariaUDPKeyUsageExhausted
 	}
-	next, err := ratchetKey(c.spec.hashNew, c.sendKey, c.spec.keyLen)
+	next, aead, err := c.nextEpochKey(c.sendKey)
 	if err != nil {
-		return err
-	}
-	aead, err := c.spec.newAEAD(next)
-	if err != nil {
-		clear(next)
 		return fmt.Errorf("TalariaUDP send key update: %w", err)
 	}
 	clear(c.sendKey)

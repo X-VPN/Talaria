@@ -34,6 +34,7 @@ import (
 
 	"github.com/X-VPN/Talaria/internal/extension"
 	"github.com/X-VPN/Talaria/internal/netdial"
+	"github.com/X-VPN/Talaria/internal/secretmem"
 	"github.com/X-VPN/Talaria/internal/sourceip"
 	"github.com/X-VPN/Talaria/internal/udpsession"
 	"github.com/X-VPN/Talaria/lifecycle"
@@ -80,6 +81,8 @@ type NewDialerReq struct {
 }
 
 type NewListenerReq struct {
+	// DisableRuntimeSecret skips runtime/secret.Do on builds that support it.
+	DisableRuntimeSecret     bool
 	ListenAddr               string
 	ListenPacket             func(network, address string) (net.PacketConn, error)
 	PacketConn               net.PacketConn
@@ -105,6 +108,7 @@ type NewListenerReq struct {
 
 type Listener struct {
 	inner                    *udpsession.Listener
+	useRuntimeSecret         bool
 	getCertificate           func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	acceptResults            chan udptlsAcceptResult
 	acceptDone               chan struct{}
@@ -395,11 +399,19 @@ func NewListener(req NewListenerReq) (*Listener, error) {
 		return nil, fmt.Errorf("TalariaUDP I/O timeout is too large: %dms", req.IOTimeoutMS)
 	}
 	wireMaxPacket := udptlsWirePacketSize(req.MaxPacket)
-	wire, err := newWireCodec(req.WireProfile, req.WireSecret, req.WireIdentity, rand.Reader)
+	useRuntimeSecret := !req.DisableRuntimeSecret
+	var wire *wireCodec
+	secretmem.Do(useRuntimeSecret, func() {
+		wire, err = newWireCodec(req.WireProfile, req.WireSecret, req.WireIdentity, rand.Reader)
+	})
 	if err != nil {
 		return nil, err
 	}
-	certificate, err := tls.X509KeyPair([]byte(req.CertPEM), []byte(req.KeyPEM))
+	wire.useRuntimeSecret = useRuntimeSecret
+	var certificate tls.Certificate
+	secretmem.Do(useRuntimeSecret, func() {
+		certificate, err = tls.X509KeyPair([]byte(req.CertPEM), []byte(req.KeyPEM))
+	})
 	if err != nil {
 		wire.Close()
 		return nil, fmt.Errorf("TalariaUDP certificate: %w", err)
@@ -422,7 +434,10 @@ func NewListener(req NewListenerReq) (*Listener, error) {
 	getCertificate := func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &certificate, nil }
 	carrierMaxPacket := wire.packetSize(wireMaxPacket)
 	wire.limitReceiverStatesBySource(limits.IPv6SourcePrefixBits)
-	retryGate, err := newRetryCookieGateWithWire(wireMaxPacket, rand.Reader, time.Now, wire)
+	var retryGate *retryCookieGate
+	secretmem.Do(useRuntimeSecret, func() {
+		retryGate, err = newRetryCookieGateWithWire(wireMaxPacket, rand.Reader, time.Now, wire)
+	})
 	if err != nil {
 		wire.Close()
 		return nil, fmt.Errorf("TalariaUDP retry cookie key: %w", err)
@@ -458,6 +473,7 @@ func NewListener(req NewListenerReq) (*Listener, error) {
 	}
 	l := &Listener{
 		inner:                    inner,
+		useRuntimeSecret:         useRuntimeSecret,
 		getCertificate:           getCertificate,
 		acceptResults:            make(chan udptlsAcceptResult, limits.AcceptQueue),
 		acceptDone:               make(chan struct{}),
@@ -682,7 +698,7 @@ func (l *Listener) awaitServerHandshake(baseConn net.Conn, source handshakeSourc
 	}
 	resultCh := make(chan result)
 	abandoned := make(chan struct{})
-	go func() {
+	go secretmem.Do(l.useRuntimeSecret, func() {
 		defer l.releaseHandshakeWorker(source)
 		var conn net.Conn
 		err := extension.Do("TalariaUDP server handshake", func() error {
@@ -697,7 +713,7 @@ func (l *Listener) awaitServerHandshake(baseConn net.Conn, source handshakeSourc
 				_ = extension.Do("TalariaUDP abandoned handshake connection close", conn.Close)
 			}
 		}
-	}()
+	})
 	defer close(abandoned)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
