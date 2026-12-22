@@ -183,6 +183,32 @@ The built-in TalariaTCP client and server require matching secrets of at least
 addressed endpoint, especially when a wire secret is reused. The preamble is
 checked before TLS, and peers never fall back to an untransformed TLS stream.
 
+On Linux, the built-in server requests a two-second `TCP_DEFER_ACCEPT`
+delay on TCP listeners that support it. The kernel can pass a connection
+to the server as soon as any data arrives or when the delay expires.
+The server still enforces a separate deadline for the complete Wire preamble.
+
+The built-in server limits pending Wire preambles and TLS negotiations
+separately. Each stage defaults to 512 connections in total and 32 per source
+(IPv4 address or IPv6 /64 by default). Both stages count toward the overall
+connection limit.
+
+When the preamble pool is full, a new arrival replaces the oldest connection
+still awaiting Wire verification. If the source has reached its preamble
+limit, only its own oldest preamble is eligible. The server reuses the
+preamble slot immediately while the old connection closes. An evicted
+reader still counts toward the overall and per-source connection limits
+until it exits.
+
+After Wire verification, the server immediately closes the new connection
+if either the global or per-source handshake limit is full. It never queues
+connections for a handshake slot or evicts an existing handshake.
+
+In `ServerConfig.TalariaTCPAdmissionLimits`,
+set `MaxPendingPreambles` and `MaxPendingPreamblesPerSourceIP` to tune the
+first stage. When both are zero, any stricter limits configured through
+`MaxPendingHandshakes` and `MaxPendingPerSourceIP` also apply to preambles.
+
 #### Wire compatibility policy
 
 TalariaUDP and TalariaTCP each accept one wire profile and use stable,
@@ -366,6 +392,29 @@ well-known `64:ff9b::/96` prefix is always decoded.
 The caller remains responsible for secure credential validation, certificate
 and private-key storage, route and DNS policy, process isolation, firewalling,
 and operating-system hardening.
+
+### Cryptographic Key Material and Session Credentials in Memory
+
+Talaria explicitly clears cryptographic key material and session credentials
+under its control after use.
+
+#### Core Dumps
+
+- On Linux, the Talaria server disables process core dumps by default. Set
+  `ServerConfig.SkipCoreDumpSetup=true` to preserve the existing settings.
+
+#### Runtime-Assisted Memory Clearing
+
+- Talaria supports Go's `runtime/secret.Do` for selected server-side operations.
+  This feature is enabled by default on Linux amd64 and arm64 builds compiled
+  with `GOEXPERIMENT=runtimesecret`. It can be disabled by setting
+  `ServerConfig.DisableRuntimeSecret=true`.
+
+#### Experimental Feature Warning
+
+`runtime/secret` is an experimental Go feature. Users should evaluate its
+stability and compatibility before enabling it in production. Disabling this
+feature does not affect Talaria's existing explicit memory-clearing mechanisms.
 
 ## Platform Notes
 

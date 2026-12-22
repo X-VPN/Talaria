@@ -18,6 +18,31 @@ import (
 	gosocks5 "github.com/things-go/go-socks5"
 )
 
+func testAdmissionLease(t *testing.T) *admissionLease {
+	t.Helper()
+	limits, err := normalizeAdmissionLimits(AdmissionLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, ok := newAdmissionLimiter(limits).acquire(nil)
+	if !ok {
+		t.Fatal("failed to acquire preamble slot")
+	}
+	t.Cleanup(lease.release)
+	return lease
+}
+
+func checkAdmissionUsage(t *testing.T, lease *admissionLease, want admissionUsage) {
+	t.Helper()
+	synctest.Wait()
+	lease.limiter.mu.Lock()
+	got := lease.limiter.total
+	lease.limiter.mu.Unlock()
+	if got != want {
+		t.Fatalf("admission usage = %+v, want %+v", got, want)
+	}
+}
+
 func TestServerClosesUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -44,8 +69,8 @@ func TestServerClosesUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 					wireReplay:       newWireReplayCache(1, 1),
 					now:              time.Now,
 					handshakeTimeout: tt.handshake,
-					handshakeWorkers: make(chan struct{}, 1),
 				}
+				lease := testAdmissionLease(t)
 				start := time.Now()
 				minWait := min(2*time.Second, tt.handshake)
 				maxWait := min(4*time.Second, tt.handshake)
@@ -58,7 +83,7 @@ func TestServerClosesUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 				done := make(chan error, 1)
 				go func() {
 					defer conn.Close()
-					done <- server.serveConn(t.Context(), raw, nil, nil, randN)
+					done <- server.serveConn(t.Context(), raw, nil, lease, randN)
 				}()
 				if tt.early != nil {
 					time.Sleep(100 * time.Millisecond)
@@ -66,7 +91,9 @@ func TestServerClosesUnverifiedConnectionAtPreambleDeadline(t *testing.T) {
 						t.Fatalf("client setup: %v", err)
 					}
 				}
+				checkAdmissionUsage(t, lease, admissionUsage{connections: 1, preambles: 1})
 				err := <-done
+				checkAdmissionUsage(t, lease, admissionUsage{connections: 1})
 				if err == nil {
 					t.Fatal("accepted connection without a preamble")
 				}
@@ -95,8 +122,8 @@ func TestServerCompletesTLSAfterPreambleDeadline(t *testing.T) {
 			wireReplay:       newWireReplayCache(1, 1),
 			now:              time.Now,
 			handshakeTimeout: 10 * time.Second,
-			handshakeWorkers: make(chan struct{}, 1),
 		}
+		lease := testAdmissionLease(t)
 		conn, peer := net.Pipe()
 		defer peer.Close()
 		done := make(chan error, 1)
@@ -104,7 +131,7 @@ func TestServerCompletesTLSAfterPreambleDeadline(t *testing.T) {
 			defer conn.Close()
 			done <- server.serveConn(t.Context(), conn, coretransport.ControlHandlerFunc(func(context.Context, net.Conn) error {
 				return nil
-			}), nil, rand.N[time.Duration])
+			}), lease, rand.N[time.Duration])
 		}()
 
 		wire := wrapClientWire(peer, key)
@@ -112,6 +139,7 @@ func TestServerCompletesTLSAfterPreambleDeadline(t *testing.T) {
 			t.Fatalf("send valid preamble: %v", err)
 		}
 		time.Sleep(5 * time.Second)
+		checkAdmissionUsage(t, lease, admissionUsage{connections: 1, handshakes: 1})
 		client := tls.Client(wire, clientTLS)
 		if err := client.Handshake(); err != nil {
 			t.Fatalf("TLS handshake after preamble deadline: %v", err)
@@ -153,7 +181,7 @@ func TestServerRejectsNegotiationDeadlineSetupFailureBeforeHandshake(t *testing.
 	serverTLS, _ := testTLSConfigs(t)
 	server := &Server{tlsConfig: serverTLS, handshakeTimeout: time.Second}
 
-	err := server.serveConn(context.Background(), raw, nil, &admissionLease{}, rand.N[time.Duration])
+	err := server.serveConn(context.Background(), raw, nil, testAdmissionLease(t), rand.N[time.Duration])
 	if !errors.Is(err, want) {
 		t.Fatalf("serve connection error = %v, want %v", err, want)
 	}
@@ -178,6 +206,7 @@ func TestServerRejectsControlDeadlineResetFailure(t *testing.T) {
 		},
 	}
 	handlerCalled := false
+	lease := testAdmissionLease(t)
 	server := &Server{
 		tlsConfig:        serverTLS,
 		wireKey:          testWireKey(t),
@@ -190,7 +219,7 @@ func TestServerRejectsControlDeadlineResetFailure(t *testing.T) {
 		done <- server.serveConn(context.Background(), serverConn, coretransport.ControlHandlerFunc(func(context.Context, net.Conn) error {
 			handlerCalled = true
 			return nil
-		}), &admissionLease{}, rand.N[time.Duration])
+		}), lease, rand.N[time.Duration])
 	}()
 
 	clientConn := tls.Client(wrapClientWire(clientRaw, testWireKey(t)), clientTLS)

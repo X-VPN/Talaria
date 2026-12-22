@@ -567,6 +567,11 @@ func TestNewDialerSnapshotsTLSConfigBeforeHandshake(t *testing.T) {
 }
 
 func TestSecureWireProfileTransfersMaximumPacket(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testSecureWireTransfer(t, false) })
+	t.Run("disableRuntimeSecret", func(t *testing.T) { testSecureWireTransfer(t, true) })
+}
+
+func testSecureWireTransfer(t *testing.T, disableRuntimeSecret bool) {
 	certificate, roots := newHandshakeTestCertificate(t)
 	privateKey, err := x509.MarshalPKCS8PrivateKey(certificate.PrivateKey)
 	if err != nil {
@@ -576,11 +581,12 @@ func TestSecureWireProfileTransfersMaximumPacket(t *testing.T) {
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey}))
 	secret := []byte("0123456789abcdef0123456789abcdef")
 	listener, err := NewListener(NewListenerReq{
-		ListenAddr:   "127.0.0.1:0",
-		CertPEM:      certPEM,
-		KeyPEM:       keyPEM,
-		WireSecret:   secret,
-		WireIdentity: testWireIdentity,
+		DisableRuntimeSecret: disableRuntimeSecret,
+		ListenAddr:           "127.0.0.1:0",
+		CertPEM:              certPEM,
+		KeyPEM:               keyPEM,
+		WireSecret:           secret,
+		WireIdentity:         testWireIdentity,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -623,6 +629,15 @@ func TestSecureWireProfileTransfersMaximumPacket(t *testing.T) {
 		t.Fatal(result.err)
 	}
 	defer result.conn.Close()
+
+	wantSecret := !disableRuntimeSecret
+	if listener.useRuntimeSecret != wantSecret || listener.wire.useRuntimeSecret != wantSecret ||
+		result.conn.(*udptlsConn).useRuntimeSecret != wantSecret {
+		t.Fatalf("server handshake, wire and epoch keys should use runtime secret = %v", wantSecret)
+	}
+	if clientConn.(*udptlsConn).useRuntimeSecret {
+		t.Fatal("server policy applied to the client")
+	}
 
 	want := bytes.Repeat([]byte{0x5a}, defaultMaxPlainPacket)
 	if _, err := clientConn.Write(want); err != nil {

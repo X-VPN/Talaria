@@ -17,7 +17,7 @@ func TestServerStopsAfterPermanentTalariaUDPAcceptError(t *testing.T) {
 	acceptor := &permanentErrorTalariaUDPAcceptor{err: want}
 	s := &Server{cancel: cancel}
 
-	s.runTalariaUDPAcceptLoop(ctx, acceptor, Config{})
+	s.runTalariaUDPAcceptLoop(ctx, acceptor, ServeOptions{})
 
 	if acceptor.calls != 1 {
 		t.Fatalf("Accept calls = %d, want 1", acceptor.calls)
@@ -37,7 +37,7 @@ func TestServerClosesConnectionReturnedWithTalariaUDPAcceptError(t *testing.T) {
 	}
 	s := &Server{cancel: cancel}
 
-	s.runTalariaUDPAcceptLoop(ctx, acceptor, Config{})
+	s.runTalariaUDPAcceptLoop(ctx, acceptor, ServeOptions{})
 
 	if err := clientConn.SetReadDeadline(time.Now().Add(time.Second)); err == nil {
 		if _, err := clientConn.Read(make([]byte, 1)); err == nil {
@@ -54,7 +54,7 @@ func TestServerStopsAfterNilTalariaUDPAcceptResult(t *testing.T) {
 	acceptor := &permanentErrorTalariaUDPAcceptor{conn: conn}
 	s := &Server{cancel: cancel}
 
-	s.runTalariaUDPAcceptLoop(ctx, acceptor, Config{})
+	s.runTalariaUDPAcceptLoop(ctx, acceptor, ServeOptions{})
 
 	if acceptor.calls != 1 {
 		t.Fatalf("Accept calls = %d, want 1", acceptor.calls)

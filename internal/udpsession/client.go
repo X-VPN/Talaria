@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -273,6 +274,12 @@ func earlierDeadline(a, b time.Time) time.Time {
 
 func (s *clientConn) BatchSize() int { return s.batchSize }
 
+// Skip failed UDP reads immediately, preserving deadlines and shutdown signals.
+func shouldDropClientReadError(err error) bool {
+	return !errors.Is(err, net.ErrClosed) && !errors.Is(err, os.ErrDeadlineExceeded) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
 // ReadBatch reads non-empty UDP datagrams without exposing empty datagrams as connection errors.
 func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) (int, error) {
 	s.readMu.Lock()
@@ -312,7 +319,7 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 				}
 				n, err := s.batchV6.ReadBatch(msgs, 0)
 				if err != nil {
-					if classifyReadError(err) == readErrorDrop {
+					if shouldDropClientReadError(err) {
 						continue
 					}
 					return 0, err
@@ -345,7 +352,7 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 			}
 			n, err := s.batchV4.ReadBatch(msgs, 0)
 			if err != nil {
-				if classifyReadError(err) == readErrorDrop {
+				if shouldDropClientReadError(err) {
 					continue
 				}
 				return 0, err
@@ -388,7 +395,7 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 			n, err := s.conn.Read(bufs[count][:s.maxPacket])
 			restoreDeadline()
 			if err != nil {
-				if classifyReadError(err) == readErrorDrop {
+				if shouldDropClientReadError(err) {
 					break
 				}
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -405,7 +412,7 @@ func (s *clientConn) ReadBatch(ctx context.Context, bufs [][]byte, sizes []int) 
 		}
 		n, err := s.conn.Read(bufs[count][:s.maxPacket])
 		if err != nil {
-			if classifyReadError(err) == readErrorDrop {
+			if shouldDropClientReadError(err) {
 				continue
 			}
 			return count, err
@@ -486,7 +493,7 @@ func (s *clientConn) readBatchGRO(ctx context.Context, bufs [][]byte, sizes []in
 			}
 			n, oobn, _, _, err := s.conn.ReadMsgUDP(s.groReadBuf, s.groReadOOB)
 			if err != nil {
-				if classifyReadError(err) == readErrorDrop {
+				if shouldDropClientReadError(err) {
 					if count > 0 {
 						break
 					}
@@ -660,7 +667,7 @@ func (s *clientConn) WriteBatch(ctx context.Context, bufs [][]byte, sizes []int)
 }
 
 func clientWriteResult(n int, err error) (int, error) {
-	if err != nil && classifyReadError(err) == readErrorDrop {
+	if err != nil && shouldDropClientReadError(err) {
 		// Linux sendmmsg can report -1 on failure; no datagrams were sent.
 		return max(n, 0), fmt.Errorf("%w: %w", ErrDatagramWrite, err)
 	}
